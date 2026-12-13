@@ -307,7 +307,6 @@ function startSharing() {
     capturePromise = navigator.mediaDevices.getDisplayMedia({
       video: { frameRate: { ideal: 30, max: 60 } },
       audio: true,
-      preferCurrentTab: true,
       selfBrowserSurface: 'exclude',
       systemAudio: 'include',
       surfaceSwitching: 'include',
