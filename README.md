@@ -1,0 +1,44 @@
+# Screen Room
+
+A small two-person screen-sharing room. One person creates an invite link and shares their screen; one guest joins and watches. The host controls the shared device.
+
+## Run locally
+
+This is a static site; there is no Node application server or build step. Use any local static HTTP server, or deploy through GitHub Pages. Screen capture requires HTTPS or `localhost`.
+
+## Deploy on GitHub Pages
+
+1. Create a new GitHub repository and push these files to its `main` branch.
+2. In **Settings → Pages**, choose **GitHub Actions** as the deployment source.
+3. The included `.github/workflows/pages.yml` deploys the repository root on pushes to `main`.
+4. Open the deployed site, create a room, and send the invite link privately to one guest.
+
+## How it works
+
+- The static frontend is hosted on GitHub Pages.
+- Trystero (loaded from `esm.run`) handles room discovery/signaling and WebRTC peer connections.
+- The host starts capture only after pressing **Share screen + audio** and approving the browser's picker.
+- Screen media is sent directly between the two browsers where network conditions allow.
+- The room is capped at two people. Invite links contain a private key in the URL fragment; treat them like secrets.
+
+This app depends on public third-party Trystero signaling relays and default STUN services. Those services are outside GitHub and have no availability guarantee. Some firewalls/NATs require TURN, which is not configured in this MVP.
+
+## Browser and privacy notes
+
+- Use a current desktop browser and HTTPS (GitHub Pages provides HTTPS).
+- Screen capture always requires a user action and browser permission. The host chooses the screen, window, or tab; the app cannot choose silently.
+- Audio capture depends on browser, operating system, and the selected share source. Select a tab and enable its audio option where available. The viewer may need to click **Enable sound** because browsers can block audible autoplay.
+- The host's screen and captured audio are sent to the guest. Close private windows and notifications before sharing.
+- The guest can watch and use the video player's local controls (volume/fullscreen); this app does not give the guest remote mouse or keyboard control.
+- Protected streaming services may block capture. This project does not attempt to bypass those protections.
+- No screen recording, account, persistent room database, or chat is included.
+
+## Testing
+
+1. Deploy or serve the site on `localhost`.
+2. Open it in two different browser profiles or devices. (A private/incognito window is useful for same-computer tests.)
+3. Create a room in one and open the copied invite in the other.
+4. Click **Share screen + audio** on the host. Choose a tab/window and enable audio if the browser offers that option.
+5. Confirm the guest sees the stream, tests sound with **Enable sound**, and can use local volume/fullscreen controls.
+6. Stop sharing and verify the guest returns to the waiting screen. Leave the room and verify capture ends.
+7. Test on different networks. Some network pairs may require a TURN relay.

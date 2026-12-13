@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#101522" />
+    <meta name="description" content="A simple private room for sharing your screen and audio with one other person." />
+    <title>Screen Room — Watch together</title>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="styles.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="hero">
+        <a class="brand" href="./" aria-label="Screen Room home">
+          <span class="brand-mark" aria-hidden="true">◉</span>
+          <span>screenroom</span>
+        </a>
+        <p class="eyebrow">A SMALL ROOM FOR TWO</p>
+        <h1>Share a screen.<br /><span>Watch together.</span></h1>
+        <p class="lede">Create a private room, send one link, and share a screen with one other person. No account or app install.</p>
+      </header>
+
+      <section id="lobby" class="card lobby-card">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">START HERE</p>
+            <h2>Make a room or join one</h2>
+          </div>
+          <span class="pill">2 PEOPLE MAX</span>
+        </div>
+
+        <label class="field-label" for="displayName">Display name <span>Optional</span></label>
+        <input id="displayName" class="text-input" type="text" maxlength="24" placeholder="Your name" autocomplete="nickname" />
+
+        <button id="createRoomButton" class="button button-primary button-wide" type="button">Create a room</button>
+
+        <details class="join-details">
+          <summary>Have an invite link?</summary>
+          <div class="copy-row">
+            <input id="joinLinkInput" class="text-input" type="url" placeholder="Paste the room invite link" autocomplete="off" />
+            <button id="joinRoomButton" class="button button-secondary" type="button">Join</button>
+          </div>
+        </details>
+
+        <p class="notice"><strong>Private by link:</strong> anyone with the invite can try to join. Share it only with the person you intend to invite.</p>
+      </section>
+
+      <section id="room" class="room-view" hidden>
+        <section class="card room-topbar">
+          <div class="room-status-wrap" aria-live="polite">
+            <span id="statusDot" class="status-dot"></span>
+            <div>
+              <h2 id="statusTitle">Joining room…</h2>
+              <p id="statusDetail" class="muted">Connecting to the other browser.</p>
+            </div>
+          </div>
+          <button id="leaveRoomButton" class="button button-quiet" type="button">Leave</button>
+        </section>
+
+        <section class="card invite-card" id="inviteCard" hidden>
+          <div>
+            <p class="eyebrow">YOUR ROOM LINK</p>
+            <p class="muted">Send this privately to one person.</p>
+          </div>
+          <div class="copy-row invite-row">
+            <input id="inviteLink" class="text-input mono-input" type="text" readonly aria-label="Room invite link" />
+            <button id="copyInviteButton" class="button button-secondary" type="button">Copy link</button>
+          </div>
+        </section>
+
+        <section id="hostPanel" class="card host-card" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">HOST CONTROLS</p>
+              <h2>Share your screen</h2>
+            </div>
+            <span id="audioState" class="pill">AUDIO NOT STARTED</span>
+          </div>
+          <p class="muted host-instructions">Click below, then choose a browser tab or window. If sharing a browser tab, select its audio option in the browser picker when available.</p>
+          <div class="action-row">
+            <button id="startShareButton" class="button button-primary" type="button">Share screen + audio</button>
+            <button id="stopShareButton" class="button button-danger" type="button" disabled>Stop sharing</button>
+          </div>
+          <video id="hostPreview" class="host-preview" autoplay muted playsinline hidden></video>
+          <p id="hostShareDetail" class="help-text" aria-live="polite">You can start sharing before your guest arrives; the stream will be sent when they join.</p>
+        </section>
+
+        <section class="card viewer-card">
+          <div class="section-heading stage-heading">
+            <div>
+              <p class="eyebrow">LIVE SCREEN</p>
+              <h2 id="stageTitle">Waiting for the host</h2>
+            </div>
+            <span id="streamPill" class="pill">NO STREAM</span>
+          </div>
+          <div id="videoStage" class="video-stage">
+            <div id="stagePlaceholder" class="stage-placeholder">
+              <span class="placeholder-icon" aria-hidden="true">▣</span>
+              <strong>Nothing is being shared yet</strong>
+              <span>When the host starts sharing, the screen will appear here.</span>
+            </div>
+            <video id="remoteVideo" autoplay playsinline controls hidden></video>
+          </div>
+          <div class="viewer-actions">
+            <p id="viewerAudioDetail" class="help-text" aria-live="polite">Audio will be available if the host shares a source that supports it.</p>
+            <button id="enableAudioButton" class="button button-secondary" type="button" hidden>Enable sound</button>
+          </div>
+        </section>
+
+        <p class="room-footnote">The host controls the shared device. This room lets you watch; it does not give viewers remote mouse or keyboard control.</p>
+      </section>
+
+      <aside class="how-it-works">
+        <div><span class="step-badge">01</span><strong>One person creates a room</strong></div>
+        <div><span class="step-badge">02</span><strong>Send the invite link</strong></div>
+        <div><span class="step-badge">03</span><strong>Host shares; guest watches</strong></div>
+      </aside>
+
+      <footer>
+        <span>Static app · WebRTC media · Trystero public signaling</span>
+        <span>Screen sharing needs browser permission. Audio support varies by device.</span>
+      </footer>
+    </main>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>
