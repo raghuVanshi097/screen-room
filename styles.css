@@ -78,6 +78,13 @@ h2 { margin: 0; font-size: 19px; letter-spacing: -.03em; }
 .relay-controls { margin-top: 17px; padding-top: 14px; border-top: 1px solid var(--border); }
 .relay-control-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--text); font-size: 12px; }
 .relay-controls .help-text { margin-top: 7px; }
+.adaptive-settings { display: grid; grid-template-columns: minmax(0, 1fr) minmax(120px, .42fr); align-items: end; gap: 14px; margin-top: 13px; padding: 11px; border: 1px solid var(--border); border-radius: 9px; background: #131b27; }
+.auto-balance-label { margin: 0; }
+.adaptive-note { grid-column: 1 / -1; margin: -7px 0 0; color: var(--muted); font-size: 9px; }
+.capacity-input-label { display: grid; gap: 5px; color: var(--muted); font-size: 10px; font-weight: 700; }
+.capacity-input-label span { display: inline; color: var(--muted); font-weight: 400; }
+.capacity-input-label input { min-height: 36px; padding: 7px 9px; font-size: 11px; }
+.relay-capacity-label { margin: 12px 0 0 27px; max-width: 190px; }
 .relay-select-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
 .relay-select-grid label { display: grid; gap: 5px; color: var(--muted); font-size: 10px; font-weight: 700; }
 .relay-select-grid select { color: var(--text); background: #0c1118; }
@@ -125,6 +132,7 @@ footer { display: flex; justify-content: space-between; gap: 14px; margin-top: 2
   .card { padding: 16px; }
   .section-heading { align-items: flex-start; }
   .invite-card { grid-template-columns: 1fr; gap: 10px; }
+  .adaptive-settings { grid-template-columns: 1fr; }
   .relay-select-grid { grid-template-columns: 1fr; }
   .invite-row { align-items: stretch; }
   .room-topbar { align-items: flex-start; }

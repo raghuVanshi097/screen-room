@@ -88,10 +88,20 @@
 
           <div id="relayControls" class="relay-controls" hidden>
             <div class="relay-control-heading">
-              <strong>Two-relay prototype</strong>
+              <strong>Adaptive relay prototype</strong>
               <span class="pill">EXPERIMENTAL</span>
             </div>
-            <p class="help-text">Choose two guests who opted in. The host sends only to those relays; each relay forwards to its assigned viewers.</p>
+            <p class="help-text">Choose two opted-in guests. The host sends to these relays; viewers beyond their declared capacity stay direct.</p>
+            <div class="adaptive-settings">
+              <label class="relay-consent-label auto-balance-label" for="autoBalanceCheckbox">
+                <input id="autoBalanceCheckbox" type="checkbox" />
+                <span><strong>Enable automatic balancing</strong><small>After sustained load, move viewers to opted-in relays. Manual routing remains available; changes use smoothed stats and a cooldown.</small></span>
+              </label>
+              <label class="capacity-input-label" for="hostUploadBudget">Host upload budget <span>Mbps</span>
+                <input id="hostUploadBudget" class="text-input" type="number" min="0.25" max="100" step="0.25" value="2.0" />
+              </label>
+              <p class="adaptive-note">Auto mode reacts to sustained measurements. Budgets reserve headroom for app traffic; they do not hard-throttle the network.</p>
+            </div>
             <div class="relay-select-grid">
               <label>Relay A<select id="relayPeerA" class="text-input"></select></label>
               <label>Relay B<select id="relayPeerB" class="text-input"></select></label>
@@ -107,7 +117,10 @@
         <section id="relayVolunteerCard" class="card relay-volunteer-card" hidden>
           <label class="relay-consent-label" for="relayConsentCheckbox">
             <input id="relayConsentCheckbox" type="checkbox" />
-            <span><strong>Allow this browser to relay</strong><small>It will forward the host’s live screen to other invited viewers and use your upload bandwidth.</small></span>
+            <span><strong>Allow this browser to relay</strong><small>It forwards the host’s screen to assigned viewers. The upload budget guides placement; it is not a hard bandwidth limiter.</small></span>
+          </label>
+          <label id="relayUploadLimitWrap" class="capacity-input-label relay-capacity-label" for="relayUploadLimit">Forwarding upload budget <span>Mbps</span>
+            <input id="relayUploadLimit" class="text-input" type="number" min="0.25" max="100" step="0.25" value="2.0" disabled />
           </label>
         </section>
 
