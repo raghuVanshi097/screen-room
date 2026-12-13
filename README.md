@@ -18,8 +18,8 @@ This is a static site; there is no Node application server or build step. Use an
 - The static frontend is hosted on GitHub Pages.
 - Trystero (loaded from `esm.run`) handles room discovery/signaling and WebRTC peer connections.
 - The host starts capture only after pressing **Share screen + audio** and approving the browser's picker.
-- Screen media is sent directly between browsers where network conditions allow.
-- The room is capped at eight people total (one host plus up to seven viewers). Peer-to-peer upload demand grows with the number of viewers, so performance depends on the host's upload bandwidth and viewer networks. Eight is a room limit, not a guarantee of smooth playback for every group.
+- Direct delivery remains the default. The room also has an experimental two-relay mode: two guests explicitly opt in, the host assigns them, and each forwards the screen only to its assigned viewers.
+- The current prototype is capped at eight people total (one host plus up to seven viewers). Peer-to-peer upload demand is redistributed to opted-in relays; it is not eliminated. Eight is a test limit, not a guarantee of smooth playback for every group.
 - Invite links contain a private key in the URL fragment; treat them like secrets.
 
 This app depends on public third-party Trystero signaling relays and default STUN services. Those services are outside GitHub and have no availability guarantee. Some firewalls/NATs require TURN, which is not configured in this MVP.
@@ -39,6 +39,8 @@ This app depends on public third-party Trystero signaling relays and default STU
 The room view includes a **Network diagnostics** panel for recording a direct-delivery baseline before experimenting with peer relays. It reports per-peer connection state, short-interval send/receive rates, video frame rate, packet loss, and encoder limitation reason. Rates are browser-reported RTP estimates, not exact network line rates.
 
 For a useful comparison, test with 1, 3, and 7 viewers on the same host/network, keep a moving screen visible while capturing, and record the host's aggregate send rate and each viewer's receive rate. A static desktop may naturally transmit very little, so do not treat a low instantaneous bitrate as a broken connection.
+
+To test the experimental tree, have two guests check **Allow this browser to relay**, then select both peers on the host and click **Apply two-relay test**. Compare the host and relay send rates with direct mode. Use only a trusted test room: peer forwarding and topology changes are experimental, and failure recovery/adaptive parent selection are not implemented yet. Old room links created before host-role links were introduced may need to be recreated.
 
 ## Testing
 

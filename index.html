@@ -85,6 +85,30 @@
           </div>
           <video id="hostPreview" class="host-preview" autoplay muted playsinline hidden></video>
           <p id="hostShareDetail" class="help-text" aria-live="polite">You can start sharing before your guest arrives; the stream will be sent when they join.</p>
+
+          <div id="relayControls" class="relay-controls" hidden>
+            <div class="relay-control-heading">
+              <strong>Two-relay prototype</strong>
+              <span class="pill">EXPERIMENTAL</span>
+            </div>
+            <p class="help-text">Choose two guests who opted in. The host sends only to those relays; each relay forwards to its assigned viewers.</p>
+            <div class="relay-select-grid">
+              <label>Relay A<select id="relayPeerA" class="text-input"></select></label>
+              <label>Relay B<select id="relayPeerB" class="text-input"></select></label>
+            </div>
+            <div class="action-row">
+              <button id="applyRelayButton" class="button button-secondary" type="button" disabled>Apply two-relay test</button>
+              <button id="directDeliveryButton" class="button button-quiet" type="button">Use direct delivery</button>
+            </div>
+            <p id="relayControlDetail" class="help-text" aria-live="polite">Direct delivery is active.</p>
+          </div>
+        </section>
+
+        <section id="relayVolunteerCard" class="card relay-volunteer-card" hidden>
+          <label class="relay-consent-label" for="relayConsentCheckbox">
+            <input id="relayConsentCheckbox" type="checkbox" />
+            <span><strong>Allow this browser to relay</strong><small>It will forward the host’s live screen to other invited viewers and use your upload bandwidth.</small></span>
+          </label>
         </section>
 
         <details id="diagnosticsCard" class="card diagnostics-card">

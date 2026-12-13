@@ -25,7 +25,7 @@ body {
   line-height: 1.55;
 }
 button, input { font: inherit; }
-button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .shell { width: min(920px, calc(100% - 32px)); margin: 0 auto; padding: 34px 0 28px; }
 .hero { position: relative; margin-bottom: 25px; padding-top: 40px; }
 .brand { position: absolute; top: 0; left: 0; display: inline-flex; gap: 8px; align-items: center; color: var(--text); font-size: 13px; font-weight: 800; letter-spacing: -.025em; text-decoration: none; }
@@ -75,6 +75,18 @@ h2 { margin: 0; font-size: 19px; letter-spacing: -.03em; }
 .host-card { border-top: 2px solid var(--accent); }
 .host-instructions { max-width: 680px; }
 .host-card .action-row { margin-top: 15px; }
+.relay-controls { margin-top: 17px; padding-top: 14px; border-top: 1px solid var(--border); }
+.relay-control-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--text); font-size: 12px; }
+.relay-controls .help-text { margin-top: 7px; }
+.relay-select-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.relay-select-grid label { display: grid; gap: 5px; color: var(--muted); font-size: 10px; font-weight: 700; }
+.relay-select-grid select { color: var(--text); background: #0c1118; }
+.relay-volunteer-card { padding: 14px 17px; }
+.relay-consent-label { display: flex; align-items: flex-start; gap: 11px; cursor: pointer; }
+.relay-consent-label input { flex: 0 0 auto; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); }
+.relay-consent-label span { display: grid; gap: 3px; }
+.relay-consent-label strong { font-size: 12px; }
+.relay-consent-label small { color: var(--muted); font-size: 10px; line-height: 1.5; }
 .help-text { margin: 9px 0 0; color: var(--muted); font-size: 11px; }
 .host-preview { width: min(100%, 480px); max-height: 240px; margin-top: 14px; border: 1px solid var(--border); border-radius: 10px; background: #05080c; object-fit: contain; }
 .viewer-card { padding: 17px; }
@@ -113,6 +125,7 @@ footer { display: flex; justify-content: space-between; gap: 14px; margin-top: 2
   .card { padding: 16px; }
   .section-heading { align-items: flex-start; }
   .invite-card { grid-template-columns: 1fr; gap: 10px; }
+  .relay-select-grid { grid-template-columns: 1fr; }
   .invite-row { align-items: stretch; }
   .room-topbar { align-items: flex-start; }
   .video-stage { min-height: 210px; }

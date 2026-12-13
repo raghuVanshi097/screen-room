@@ -17,6 +17,14 @@ const startShareButton = $('startShareButton');
 const stopShareButton = $('stopShareButton');
 const hostPreview = $('hostPreview');
 const hostShareDetail = $('hostShareDetail');
+const relayControls = $('relayControls');
+const relayPeerAInput = $('relayPeerA');
+const relayPeerBInput = $('relayPeerB');
+const applyRelayButton = $('applyRelayButton');
+const directDeliveryButton = $('directDeliveryButton');
+const relayControlDetail = $('relayControlDetail');
+const relayVolunteerCard = $('relayVolunteerCard');
+const relayConsentCheckbox = $('relayConsentCheckbox');
 const audioState = $('audioState');
 const statusDot = $('statusDot');
 const statusTitle = $('statusTitle');
@@ -31,7 +39,7 @@ const diagnosticsSummary = $('diagnosticsSummary');
 const diagnosticsRows = $('diagnosticsRows');
 const toast = $('toast');
 
-let joinRoomFromTrystero;
+let trysteroModule = null;
 let activeRoom = null;
 let currentRoomId = '';
 let isHost = false;
@@ -41,6 +49,19 @@ let toastTimer = null;
 let diagnosticsTimer = null;
 let previousRtpStats = new Map();
 let displayedName = '';
+let selfPeerId = '';
+let selfUserId = '';
+let topologyState = null;
+let activeTopology = { version: 0, mode: 'direct', rootPeerId: '', relayPeerIds: [], parents: {} };
+let relayConsentAction = null;
+let relayConsentByPeer = new Map();
+let incomingScreen = null;
+let pendingIncomingScreens = new Map();
+let remoteParentPeerId = '';
+let sourceStreamTargets = new Set();
+let forwardedStreamTargets = new Set();
+let forwardedStream = null;
+let topologyRefreshTimer = null;
 
 try {
   displayedName = localStorage.getItem('screen-room-name') || '';
@@ -65,10 +86,6 @@ function showToast(message) {
   toast.classList.add('visible');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => toast.classList.remove('visible'), 2600);
-}
-
-function hostStorageKey(roomId) {
-  return `screen-room-host:${roomId}`;
 }
 
 function makeInviteUrl(roomId, password) {
@@ -103,12 +120,14 @@ function parseInvite(value) {
 }
 
 async function loadTrystero() {
-  if (joinRoomFromTrystero) return joinRoomFromTrystero;
+  if (trysteroModule) return trysteroModule;
   setStatus('Loading room service…', 'Connecting to the public signaling service.', 'working');
   const module = await import(TRYSTERO_MODULE);
-  if (typeof module.joinRoom !== 'function') throw new Error('The room library loaded without its joinRoom function.');
-  joinRoomFromTrystero = module.joinRoom;
-  return joinRoomFromTrystero;
+  if (typeof module.joinRoom !== 'function' || typeof module.roles !== 'function') {
+    throw new Error('The room library loaded without the required room and roles APIs.');
+  }
+  trysteroModule = module;
+  return trysteroModule;
 }
 
 function peerCount(room = activeRoom) {
@@ -284,6 +303,260 @@ function stopDiagnostics() {
   }
 }
 
+function getPeerRecords(room = activeRoom) {
+  if (!room) return {};
+  try { return room.getPeers() || {}; } catch { return {}; }
+}
+
+function getCurrentPeerIds() {
+  return Object.keys(getPeerRecords()).filter((peerId) => peerId !== selfPeerId);
+}
+
+function isValidTopology(value) {
+  if (!value || !Number.isInteger(value.version) || value.version < 0
+    || !['direct', 'two-relay'].includes(value.mode)
+    || typeof value.rootPeerId !== 'string'
+    || !Array.isArray(value.relayPeerIds)
+    || !value.parents || typeof value.parents !== 'object' || Array.isArray(value.parents)) return false;
+  if (value.version === 0) return value.mode === 'direct' && !value.rootPeerId
+    && value.relayPeerIds.length === 0 && Object.keys(value.parents).length === 0;
+  if (!value.rootPeerId || Object.hasOwn(value.parents, value.rootPeerId)) return false;
+  if (value.mode === 'direct') {
+    return value.relayPeerIds.length === 0
+      && Object.values(value.parents).every((parentPeerId) => parentPeerId === value.rootPeerId);
+  }
+  if (value.relayPeerIds.length !== 2 || new Set(value.relayPeerIds).size !== 2
+    || value.relayPeerIds.some((peerId) => value.parents[peerId] !== value.rootPeerId)) return false;
+  const relayIds = new Set(value.relayPeerIds);
+  return Object.entries(value.parents).every(([peerId, parentPeerId]) =>
+    relayIds.has(peerId) ? parentPeerId === value.rootPeerId : relayIds.has(parentPeerId));
+}
+
+function getChildrenFor(peerId, topology = activeTopology) {
+  return Object.entries(topology.parents || {})
+    .filter(([, parentPeerId]) => parentPeerId === peerId)
+    .map(([childPeerId]) => childPeerId);
+}
+
+function refreshRelayOptions() {
+  if (!activeRoom || !isHost || !relayPeerAInput || !relayPeerBInput) return;
+  const peers = getPeerRecords();
+  const willing = Object.keys(peers)
+    .filter((peerId) => peerId !== selfPeerId && relayConsentByPeer.get(peerId) === true);
+
+  for (const [select, previousValue] of [
+    [relayPeerAInput, relayPeerAInput.value],
+    [relayPeerBInput, relayPeerBInput.value],
+  ]) {
+    select.replaceChildren();
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = willing.length ? 'Choose an opted-in guest' : 'No guests opted in';
+    select.append(placeholder);
+    for (const peerId of willing) {
+      const option = document.createElement('option');
+      option.value = peerId;
+      option.textContent = formatPeerId(peerId);
+      option.title = peerId;
+      select.append(option);
+    }
+    if (willing.includes(previousValue)) select.value = previousValue;
+  }
+  applyRelayButton.disabled = willing.length < 2;
+}
+
+async function reconcileOutgoingStream(stream, currentTargets, desiredTargets, metadata) {
+  if (!activeRoom || !stream) return;
+  for (const peerId of [...currentTargets]) {
+    if (desiredTargets.has(peerId)) continue;
+    try { await activeRoom.removeStream(stream, { target: peerId }); } catch { /* peer may have left */ }
+    currentTargets.delete(peerId);
+  }
+  for (const peerId of desiredTargets) {
+    if (currentTargets.has(peerId)) continue;
+    try {
+      await activeRoom.addStream(stream, { target: peerId, metadata });
+      currentTargets.add(peerId);
+    } catch (error) {
+      if (isHost) hostShareDetail.textContent = `Could not send to ${formatPeerId(peerId)}: ${error.message || 'connection error'}`;
+    }
+  }
+}
+
+async function reconcileHostStream() {
+  if (!activeRoom || !isHost || !screenStream) return;
+  const connected = new Set(getCurrentPeerIds());
+  const assigned = activeTopology.rootPeerId === selfPeerId
+    ? getChildrenFor(selfPeerId)
+    : [];
+  const desired = new Set(assigned.filter((peerId) => connected.has(peerId)));
+  const metadata = {
+    kind: 'screen',
+    originPeerId: selfPeerId,
+    parentPeerId: selfPeerId,
+    topologyVersion: activeTopology.version,
+    hopCount: 0,
+  };
+  await reconcileOutgoingStream(screenStream, sourceStreamTargets, desired, metadata);
+}
+
+async function reconcileRelayStream() {
+  if (!activeRoom || isHost || !selfPeerId) return;
+  const expectedParent = activeTopology.parents?.[selfPeerId];
+  const receivedFromExpectedParent = incomingScreen && incomingScreen.peerId === expectedParent;
+  const stream = receivedFromExpectedParent ? incomingScreen.stream : null;
+
+  if (forwardedStream && forwardedStream !== stream) {
+    await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
+    forwardedStream = null;
+  }
+  const desired = new Set(stream ? getChildrenFor(selfPeerId).filter((peerId) => peerId !== expectedParent) : []);
+  if (!stream || desired.size === 0) {
+    if (forwardedStream) await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
+    forwardedStream = null;
+    return;
+  }
+
+  forwardedStream = stream;
+  const incomingMetadata = incomingScreen.metadata || {};
+  const metadata = {
+    kind: 'screen',
+    originPeerId: activeTopology.rootPeerId,
+    parentPeerId: selfPeerId,
+    topologyVersion: activeTopology.version,
+    hopCount: (Number(incomingMetadata.hopCount) || 0) + 1,
+  };
+  await reconcileOutgoingStream(stream, forwardedStreamTargets, desired, metadata);
+}
+
+async function applyTopology(value) {
+  if (!isValidTopology(value) || activeRoom == null) return;
+  activeTopology = value;
+  if (!isHost && selfPeerId && value.rootPeerId) {
+    for (const [peerId, pending] of [...pendingIncomingScreens]) {
+      pendingIncomingScreens.delete(peerId);
+      handleIncomingScreen(pending.stream, pending.info);
+    }
+  }
+
+  if (isHost) {
+    if (relayControlDetail) {
+      relayControlDetail.textContent = value.mode === 'two-relay'
+        ? `Two-relay routing active · host sends to ${value.relayPeerIds.length} relays · ${Object.keys(value.parents).length - value.relayPeerIds.length} guest branches assigned.`
+        : 'Direct delivery is active.';
+    }
+    await reconcileHostStream();
+    refreshRelayOptions();
+    return;
+  }
+
+  if (remoteParentPeerId && activeTopology.parents[selfPeerId] !== remoteParentPeerId) {
+    clearRemoteStream(remoteStream, 'Changing delivery path…');
+    incomingScreen = null;
+  }
+  const children = getChildrenFor(selfPeerId);
+  relayVolunteerCard.hidden = false;
+  const relayState = children.length > 0
+    ? `This browser is forwarding to ${children.length} viewer${children.length === 1 ? '' : 's'}.`
+    : 'This browser is not currently forwarding the screen.';
+  relayVolunteerCard.querySelector('small').textContent = relayConsentCheckbox.checked
+    ? `${relayState} Your upload bandwidth is being used.`
+    : 'It will forward the host’s live screen to other invited viewers and use your upload bandwidth.';
+  await reconcileRelayStream();
+}
+
+async function publishTopology(mode, relayPeerIds = []) {
+  if (!isHost || !topologyState || !selfPeerId) return;
+  const peers = getCurrentPeerIds();
+  const parents = {};
+  let relays = [];
+
+  if (mode === 'two-relay') {
+    relays = [...new Set(relayPeerIds)].filter((peerId) => peers.includes(peerId)
+      && relayConsentByPeer.get(peerId) === true);
+    if (relays.length !== 2) throw new Error('Choose two connected guests who have opted in to relay.');
+    for (const relayPeerId of relays) parents[relayPeerId] = selfPeerId;
+    const childCounts = new Map(relays.map((peerId) => [peerId, 0]));
+    const leaves = peers.filter((peerId) => !relays.includes(peerId)).sort();
+    for (const peerId of leaves) {
+      const parentPeerId = [...childCounts.entries()].sort((a, b) => a[1] - b[1])[0][0];
+      parents[peerId] = parentPeerId;
+      childCounts.set(parentPeerId, childCounts.get(parentPeerId) + 1);
+    }
+  } else {
+    for (const peerId of peers) parents[peerId] = selfPeerId;
+  }
+
+  const topology = {
+    version: Math.max(activeTopology.version || 0, Number(topologyState.get()?.version) || 0) + 1,
+    mode: mode === 'two-relay' ? 'two-relay' : 'direct',
+    rootPeerId: selfPeerId,
+    relayPeerIds: relays,
+    parents,
+  };
+  await topologyState.set(topology);
+  await applyTopology(topology);
+}
+
+function queueTopologyRefresh() {
+  clearTimeout(topologyRefreshTimer);
+  topologyRefreshTimer = setTimeout(async () => {
+    if (!isHost || !topologyState) return;
+    try {
+      if (activeTopology.mode === 'two-relay') {
+        const relays = activeTopology.relayPeerIds.filter((peerId) =>
+          getCurrentPeerIds().includes(peerId) && relayConsentByPeer.get(peerId) === true);
+        if (relays.length === 2) await publishTopology('two-relay', relays);
+        else await publishTopology('direct');
+      } else {
+        await publishTopology('direct');
+      }
+    } catch (error) {
+      relayControlDetail.textContent = error.message || 'Could not refresh the relay route.';
+    }
+  }, 250);
+}
+
+function handleIncomingScreen(stream, info = {}) {
+  if (isHost || !stream) return;
+  const metadata = info.metadata || {};
+  if (metadata.kind !== 'screen') return;
+  if (!selfPeerId || !activeTopology.rootPeerId) {
+    pendingIncomingScreens.set(info.peerId || stream.id, { stream, info });
+    return;
+  }
+  if (metadata.originPeerId !== activeTopology.rootPeerId) return;
+  pendingIncomingScreens.delete(info.peerId || stream.id);
+  const expectedParent = activeTopology.parents?.[selfPeerId];
+  const parentPeerId = metadata.parentPeerId || info.peerId;
+  if (!expectedParent || info.peerId !== expectedParent || parentPeerId !== expectedParent) return;
+
+  incomingScreen = { stream, peerId: info.peerId, metadata };
+  showRemoteStream(stream, metadata, info.peerId);
+  reconcileRelayStream();
+}
+
+function handlePeerSetChanged(peerId, joined) {
+  if (!activeRoom) return;
+  if (!joined) {
+    relayConsentByPeer.delete(peerId);
+    if (incomingScreen?.peerId === peerId) {
+      incomingScreen = null;
+      clearRemoteStream(remoteStream, 'The relay disconnected. Waiting for the host to restore the stream.');
+      reconcileRelayStream();
+    }
+  }
+  refreshRelayOptions();
+  if (isHost) queueTopologyRefresh();
+}
+
+function publishRelayConsent() {
+  if (!relayConsentAction) return;
+  relayConsentAction.send({ allow: relayConsentCheckbox.checked }).catch(() => {
+    showToast('Could not update relay consent. Check the room connection.');
+  });
+}
+
 function updateRoomStatus() {
   if (!activeRoom) return;
   const peers = peerCount();
@@ -294,15 +567,31 @@ function updateRoomStatus() {
   }
 }
 
-function showRemoteStream(stream) {
-  if (!stream || (remoteStream && remoteStream.id === stream.id)) return;
+function clearRemoteStream(stream = remoteStream, message = 'The host stopped sharing.') {
+  if (stream && remoteStream !== stream) return;
+  remoteStream = null;
+  remoteParentPeerId = '';
+  remoteVideo.pause();
+  remoteVideo.srcObject = null;
+  remoteVideo.hidden = true;
+  stagePlaceholder.hidden = false;
+  stageTitle.textContent = 'Waiting for the host';
+  streamPill.textContent = 'NO STREAM';
+  streamPill.className = 'pill';
+  viewerAudioDetail.textContent = message;
+  enableAudioButton.hidden = true;
+}
+
+function showRemoteStream(stream, metadata = {}, parentPeerId = '') {
+  if (!stream || remoteStream === stream) return;
   remoteStream = stream;
+  remoteParentPeerId = parentPeerId;
   remoteVideo.srcObject = stream;
   remoteVideo.hidden = false;
   stagePlaceholder.hidden = true;
   streamPill.textContent = 'LIVE SCREEN';
   streamPill.className = 'pill live';
-  stageTitle.textContent = 'The host is sharing';
+  stageTitle.textContent = Number(metadata.hopCount) > 0 ? 'The screen is being relayed' : 'The host is sharing';
 
   const hasAudio = stream.getAudioTracks().length > 0;
   remoteVideo.muted = true;
@@ -317,16 +606,10 @@ function showRemoteStream(stream) {
   for (const track of stream.getTracks()) {
     track.addEventListener('ended', () => {
       if (remoteStream !== stream || stream.getTracks().some((item) => item.readyState === 'live')) return;
-      remoteStream = null;
-      remoteVideo.srcObject = null;
-      remoteVideo.hidden = true;
-      stagePlaceholder.hidden = false;
-      stageTitle.textContent = 'Waiting for the host';
-      streamPill.textContent = 'NO STREAM';
-      streamPill.className = 'pill';
-      viewerAudioDetail.textContent = 'The host stopped sharing.';
-      enableAudioButton.hidden = true;
-    });
+      if (incomingScreen?.stream === stream) incomingScreen = null;
+      clearRemoteStream(stream, 'The upstream screen stream ended.');
+      reconcileRelayStream();
+    }, { once: true });
   }
 }
 
@@ -358,59 +641,52 @@ function setHostAudioState(hasAudio) {
     : 'Your screen is being sent, but the browser did not provide audio. Stop and share again, choosing a tab with audio if available.';
 }
 
-function sendScreenToPeer(room, userId) {
-  if (!screenStream || activeRoom !== room || !userId) return;
-  room.addStream(screenStream, { target: userId, metadata: { kind: 'screen' } })
-    .catch((error) => {
-      if (activeRoom === room) hostShareDetail.textContent = `Could not send the screen stream: ${error.message || 'connection error'}`;
-    });
-}
-
 function listenForPeerEvents(room, joinHandler, leaveHandler) {
-  const onJoin = typeof room.onUserJoin === 'function' ? room.onUserJoin : room.onPeerJoin;
-  const onLeave = typeof room.onUserLeave === 'function' ? room.onUserLeave : room.onPeerLeave;
+  const onJoin = typeof room.onPeerJoin === 'function' ? room.onPeerJoin : room.onUserJoin;
+  const onLeave = typeof room.onPeerLeave === 'function' ? room.onPeerLeave : room.onUserLeave;
   if (typeof onJoin === 'function') onJoin.call(room, joinHandler, { replay: true });
   if (typeof onLeave === 'function') onLeave.call(room, leaveHandler);
 }
 
-async function joinRoom(roomId, password, inviteUrl) {
+async function joinRoom(roomId, password, inviteUrl, createAsHost = false) {
   await leaveRoom(false);
   currentRoomId = roomId;
-  try {
-    isHost = sessionStorage.getItem(hostStorageKey(roomId)) === '1';
-  } catch {
-    isHost = false;
-  }
+  isHost = createAsHost;
 
   lobby.hidden = true;
   roomView.hidden = false;
-  inviteCard.hidden = !isHost;
-  hostPanel.hidden = !isHost;
+  inviteCard.hidden = true;
+  hostPanel.hidden = true;
+  relayControls.hidden = true;
+  relayVolunteerCard.hidden = true;
   updateStageForRole(false);
-  inviteLinkInput.value = inviteUrl.href;
-  history.replaceState(null, '', inviteUrl.href);
+  if (inviteUrl) {
+    inviteLinkInput.value = inviteUrl.href;
+    history.replaceState(null, '', inviteUrl.href);
+  }
   setStatus('Joining room…', 'Finding the other browser and negotiating a direct connection.', 'working');
 
   try {
-    const join = await loadTrystero();
+    const library = await loadTrystero();
     if (currentRoomId !== roomId) return;
-    const room = join({ appId: APP_ID, password, maxUsers: 8 }, roomId);
+    const rolePlugin = createAsHost ? library.roles({ selfAsAdmin: true }) : library.roles();
+    const room = library.joinRoom({ appId: APP_ID, password, maxUsers: 8, use: [rolePlugin] }, roomId);
     activeRoom = room;
 
     if (typeof room.onPeerStream === 'function') {
       room.onPeerStream((stream, info = {}) => {
         if (activeRoom !== room) return;
-        if (info.metadata?.kind && info.metadata.kind !== 'screen') return;
-        showRemoteStream(stream);
+        handleIncomingScreen(stream, info);
       }, { replay: true });
     }
 
-    listenForPeerEvents(room, ({ userId }) => {
-      if (activeRoom !== room) return;
-      if (isHost) sendScreenToPeer(room, userId);
+    listenForPeerEvents(room, ({ peerId }) => {
+      if (activeRoom !== room || !peerId) return;
+      handlePeerSetChanged(peerId, true);
       updateRoomStatus();
-    }, () => {
-      if (activeRoom !== room) return;
+    }, ({ peerId }) => {
+      if (activeRoom !== room || !peerId) return;
+      handlePeerSetChanged(peerId, false);
       updateRoomStatus();
     });
 
@@ -430,15 +706,54 @@ async function joinRoom(roomId, password, inviteUrl) {
 
     if (room.ready) await room.ready;
     if (activeRoom !== room) return;
+    const self = await room.getSelf();
+    selfPeerId = self.peerId;
+    selfUserId = self.userId;
+    const assignedRoles = room.getRoles?.(selfUserId) || [];
+    isHost = createAsHost || assignedRoles.includes('admin');
+
+    const canonicalRoomId = createAsHost ? (self.roomId || roomId) : roomId;
+    const finalInviteUrl = inviteUrl || makeInviteUrl(canonicalRoomId, password);
+    inviteLinkInput.value = finalInviteUrl.href;
+    history.replaceState(null, '', finalInviteUrl.href);
+    inviteCard.hidden = !isHost;
+    hostPanel.hidden = !isHost;
+    relayControls.hidden = !isHost;
+    relayVolunteerCard.hidden = isHost;
+    relayConsentCheckbox.checked = false;
+    updateStageForRole(false);
+
+    topologyState = room.makeState('relay-topology', {
+      version: 0,
+      mode: 'direct',
+      rootPeerId: '',
+      relayPeerIds: [],
+      parents: {},
+    }, { roles: ['admin'], validate: isValidTopology });
+    topologyState.onChange((value) => applyTopology(value), { replay: true });
+    activeTopology = topologyState.get();
+
+    relayConsentByPeer.clear();
+    relayConsentAction = room.makeAction('relay-consent');
+    relayConsentAction.onMessage((data, { peerId }) => {
+      if (!peerId || typeof data?.allow !== 'boolean') return;
+      relayConsentByPeer.set(peerId, data.allow);
+      refreshRelayOptions();
+      if (isHost && !data.allow && activeTopology.relayPeerIds.includes(peerId)) queueTopologyRefresh();
+    });
+    refreshRelayOptions();
+
     startDiagnostics(room);
+    if (isHost) await publishTopology('direct');
+    else await applyTopology(activeTopology);
     updateRoomStatus();
   } catch (error) {
     if (currentRoomId !== roomId) return;
     activeRoom = null;
     setStatus('Could not join room', error.message || 'Check the invite link and internet connection.', 'error');
-    if (isHost) {
-      try { sessionStorage.removeItem(hostStorageKey(roomId)); } catch { /* optional */ }
-    }
+    isHost = false;
+    selfPeerId = '';
+    selfUserId = '';
   }
 }
 
@@ -447,9 +762,7 @@ async function createRoom() {
   try {
     const roomId = `room-${crypto.randomUUID()}`;
     const password = `${crypto.randomUUID()}${crypto.randomUUID()}`;
-    const inviteUrl = makeInviteUrl(roomId, password);
-    try { sessionStorage.setItem(hostStorageKey(roomId), '1'); } catch { /* host status lasts for this page only */ }
-    await joinRoom(roomId, password, inviteUrl);
+    await joinRoom(roomId, password, null, true);
     if (activeRoom) showToast('Room created. Copy the invite for your guest.');
   } catch (error) {
     setStatus('Could not create room', error.message || 'This browser could not create a secure room ID.', 'error');
@@ -504,7 +817,10 @@ function startSharing() {
     setHostAudioState(stream.getAudioTracks().length > 0);
     stream.getVideoTracks()[0]?.addEventListener('ended', () => stopSharing(true), { once: true });
     try {
-      await activeRoom.addStream(stream, { metadata: { kind: 'screen' } });
+      await reconcileHostStream();
+      hostShareDetail.textContent = activeTopology.mode === 'two-relay'
+        ? 'Screen capture is active. The stream is being sent to the selected relays.'
+        : 'Screen capture is active. The stream is being sent directly to connected guests.';
     } catch (error) {
       hostShareDetail.textContent = `Screen capture started, but sending failed: ${error.message || 'connection error'}`;
     }
@@ -525,7 +841,10 @@ function stopSharing(endedByBrowser = false) {
   const stream = screenStream;
   if (!stream) return;
   screenStream = null;
-  try { activeRoom?.removeStream(stream); } catch { /* room may already have left */ }
+  for (const peerId of [...sourceStreamTargets]) {
+    try { Promise.resolve(activeRoom?.removeStream(stream, { target: peerId })).catch(() => {}); } catch { /* room may already have left */ }
+  }
+  sourceStreamTargets.clear();
   stream.getTracks().forEach((track) => {
     if (track.readyState === 'live') track.stop();
   });
@@ -543,18 +862,30 @@ function stopSharing(endedByBrowser = false) {
 
 async function leaveRoom(showLobby = true) {
   const oldRoom = activeRoom;
-  const oldRoomId = currentRoomId;
   stopDiagnostics();
+  clearTimeout(topologyRefreshTimer);
   stopSharing(false);
+  if (forwardedStream && oldRoom) {
+    try { await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {}); } catch { /* room may already have left */ }
+  }
   activeRoom = null;
   currentRoomId = '';
   isHost = false;
+  selfPeerId = '';
+  selfUserId = '';
+  topologyState = null;
+  relayConsentAction = null;
+  relayConsentByPeer.clear();
+  incomingScreen = null;
+  pendingIncomingScreens.clear();
+  forwardedStream = null;
+  forwardedStreamTargets.clear();
+  sourceStreamTargets.clear();
   remoteStream = null;
+  remoteParentPeerId = '';
+  activeTopology = { version: 0, mode: 'direct', rootPeerId: '', relayPeerIds: [], parents: {} };
   if (oldRoom) {
     try { await oldRoom.leave(); } catch { /* already closed */ }
-  }
-  if (oldRoomId) {
-    try { sessionStorage.removeItem(hostStorageKey(oldRoomId)); } catch { /* optional */ }
   }
   remoteVideo.pause();
   remoteVideo.srcObject = null;
@@ -568,6 +899,8 @@ async function leaveRoom(showLobby = true) {
   stopShareButton.disabled = true;
   inviteCard.hidden = true;
   hostPanel.hidden = true;
+  relayControls.hidden = true;
+  relayVolunteerCard.hidden = true;
   if (showLobby) {
     roomView.hidden = true;
     lobby.hidden = false;
@@ -603,6 +936,29 @@ createButton.addEventListener('click', createRoom);
 joinButton.addEventListener('click', joinFromInput);
 leaveButton.addEventListener('click', () => leaveRoom(true));
 copyInviteButton.addEventListener('click', copyInvite);
+applyRelayButton.addEventListener('click', async () => {
+  try {
+    await publishTopology('two-relay', [relayPeerAInput.value, relayPeerBInput.value]);
+    showToast('Two-relay test route applied.');
+  } catch (error) {
+    relayControlDetail.textContent = error.message || 'Could not apply the two-relay route.';
+  }
+});
+directDeliveryButton.addEventListener('click', async () => {
+  try {
+    await publishTopology('direct');
+    showToast('Direct delivery restored.');
+  } catch (error) {
+    relayControlDetail.textContent = error.message || 'Could not restore direct delivery.';
+  }
+});
+relayConsentCheckbox.addEventListener('change', () => {
+  publishRelayConsent();
+  const detail = relayVolunteerCard.querySelector('small');
+  if (detail) detail.textContent = relayConsentCheckbox.checked
+    ? 'You have opted in. The host may assign this browser to forward the screen.'
+    : 'It will forward the host’s live screen to other invited viewers and use your upload bandwidth.';
+});
 startShareButton.addEventListener('click', startSharing);
 stopShareButton.addEventListener('click', () => stopSharing(false));
 enableAudioButton.addEventListener('click', enableSound);
