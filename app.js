@@ -222,7 +222,7 @@ async function joinRoom(roomId, password, inviteUrl) {
   try {
     const join = await loadTrystero();
     if (currentRoomId !== roomId) return;
-    const room = join({ appId: APP_ID, password, maxUsers: 2 }, roomId);
+    const room = join({ appId: APP_ID, password, maxUsers: 8 }, roomId);
     activeRoom = room;
 
     if (typeof room.onPeerStream === 'function') {
@@ -246,7 +246,7 @@ async function joinRoom(roomId, password, inviteUrl) {
       room.onError((error) => {
         if (activeRoom !== room) return;
         const messages = {
-          'room-full': 'This room already has two people. Ask the host for a new invite.',
+          'room-full': 'This room already has eight people. Ask the host for a new invite.',
           'relay-failed': 'Could not reach the public room service. Check the internet and try again.',
           'peer-connect-failed': 'The room was found, but this network blocked the direct connection. A TURN relay may be needed.',
           'decrypt-failed': 'This invite is incomplete or invalid. Ask the host for a fresh link.',

@@ -1,6 +1,6 @@
 # Screen Room
 
-A small two-person screen-sharing room. One person creates an invite link and shares their screen; one guest joins and watches. The host controls the shared device.
+A small-group screen-sharing room for up to eight people. One person creates an invite link and shares their screen; up to seven guests join and watch. The host controls the shared device.
 
 ## Run locally
 
@@ -11,15 +11,16 @@ This is a static site; there is no Node application server or build step. Use an
 1. Create a new GitHub repository and push these files to its `main` branch.
 2. In **Settings → Pages**, choose **GitHub Actions** as the deployment source.
 3. The included `.github/workflows/pages.yml` deploys the repository root on pushes to `main`.
-4. Open the deployed site, create a room, and send the invite link privately to one guest.
+4. Open the deployed site, create a room, and send the invite link privately to up to seven guests.
 
 ## How it works
 
 - The static frontend is hosted on GitHub Pages.
 - Trystero (loaded from `esm.run`) handles room discovery/signaling and WebRTC peer connections.
 - The host starts capture only after pressing **Share screen + audio** and approving the browser's picker.
-- Screen media is sent directly between the two browsers where network conditions allow.
-- The room is capped at two people. Invite links contain a private key in the URL fragment; treat them like secrets.
+- Screen media is sent directly between browsers where network conditions allow.
+- The room is capped at eight people total (one host plus up to seven viewers). Peer-to-peer upload demand grows with the number of viewers, so performance depends on the host's upload bandwidth and viewer networks. Eight is a room limit, not a guarantee of smooth playback for every group.
+- Invite links contain a private key in the URL fragment; treat them like secrets.
 
 This app depends on public third-party Trystero signaling relays and default STUN services. Those services are outside GitHub and have no availability guarantee. Some firewalls/NATs require TURN, which is not configured in this MVP.
 
@@ -36,8 +37,8 @@ This app depends on public third-party Trystero signaling relays and default STU
 ## Testing
 
 1. Deploy or serve the site on `localhost`.
-2. Open it in two different browser profiles or devices. (A private/incognito window is useful for same-computer tests.)
-3. Create a room in one and open the copied invite in the other.
+2. Open it in two or more different browser profiles or devices. (A private/incognito window is useful for same-computer tests.)
+3. Create a room in one and open the copied invite in the other browsers.
 4. Click **Share screen + audio** on the host. Choose a tab/window and enable audio if the browser offers that option.
 5. Confirm the guest sees the stream, tests sound with **Enable sound**, and can use local volume/fullscreen controls.
 6. Stop sharing and verify the guest returns to the waiting screen. Leave the room and verify capture ends.
