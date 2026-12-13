@@ -34,6 +34,12 @@ This app depends on public third-party Trystero signaling relays and default STU
 - Protected streaming services may block capture. This project does not attempt to bypass those protections.
 - No screen recording, account, persistent room database, or chat is included.
 
+## Relay experiments
+
+The room view includes a **Network diagnostics** panel for recording a direct-delivery baseline before experimenting with peer relays. It reports per-peer connection state, short-interval send/receive rates, video frame rate, packet loss, and encoder limitation reason. Rates are browser-reported RTP estimates, not exact network line rates.
+
+For a useful comparison, test with 1, 3, and 7 viewers on the same host/network, keep a moving screen visible while capturing, and record the host's aggregate send rate and each viewer's receive rate. A static desktop may naturally transmit very little, so do not treat a low instantaneous bitrate as a broken connection.
+
 ## Testing
 
 1. Deploy or serve the site on `localhost`.

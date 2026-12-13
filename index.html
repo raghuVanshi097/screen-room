@@ -87,6 +87,29 @@
           <p id="hostShareDetail" class="help-text" aria-live="polite">You can start sharing before your guest arrives; the stream will be sent when they join.</p>
         </section>
 
+        <details id="diagnosticsCard" class="card diagnostics-card">
+          <summary>Network diagnostics <span>For relay testing</span></summary>
+          <p class="muted">Live WebRTC stats from this browser’s direct peer connections. Bitrates are short-interval RTP estimates and exclude transport overhead; use them to compare tests, not as exact line speeds.</p>
+          <div id="diagnosticsSummary" class="diagnostics-summary" aria-live="polite">Waiting for peer stats…</div>
+          <div class="diagnostics-table-wrap">
+            <table class="diagnostics-table">
+              <thead>
+                <tr>
+                  <th>Peer</th>
+                  <th>Connection</th>
+                  <th>Send</th>
+                  <th>Receive</th>
+                  <th>Video</th>
+                  <th>Encode limit</th>
+                </tr>
+              </thead>
+              <tbody id="diagnosticsRows">
+                <tr><td colspan="6" class="diagnostics-empty">No peer connections yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+
         <section class="card viewer-card">
           <div class="section-heading stage-heading">
             <div>
