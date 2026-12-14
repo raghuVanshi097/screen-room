@@ -2,6 +2,8 @@
 
 A small-group screen-sharing room for up to eight people. One person creates an invite link and shares their screen; up to seven guests join and watch. The host controls the shared device.
 
+See [Adaptive Relay Architecture](docs/ADAPTIVE-RELAY-ARCHITECTURE.md) for the design, current implementation status, test observations, diagrams, references, and next steps.
+
 ## Run locally
 
 This is a static site; there is no Node application server or build step. Use any local static HTTP server, or deploy through GitHub Pages. Screen capture requires HTTPS or `localhost`.
@@ -29,7 +31,7 @@ This app depends on public third-party Trystero signaling relays and default STU
 - Use a current desktop browser and HTTPS (GitHub Pages provides HTTPS).
 - Screen capture always requires a user action and browser permission. The host chooses the screen, window, or tab; the app cannot choose silently.
 - Audio capture depends on browser, operating system, and the selected share source. Select a tab and enable its audio option where available. The viewer may need to click **Enable sound** because browsers can block audible autoplay.
-- The host's screen and captured audio are sent to the guest. Close private windows and notifications before sharing.
+- The host's screen and captured audio are sent to guests directly or through opted-in relay guests. Close private windows and notifications before sharing; treat relays as trusted viewers.
 - The guest can watch and use the video player's local controls (volume/fullscreen); this app does not give the guest remote mouse or keyboard control.
 - Protected streaming services may block capture. This project does not attempt to bypass those protections.
 - No screen recording, account, persistent room database, or chat is included.
