@@ -433,19 +433,20 @@ function clearPendingHandoff(restoreOldPath = false) {
 }
 
 function hasDecodedLiveVideo(stream = remoteStream) {
-  return Boolean(stream && stream.getVideoTracks().some((track) => track.readyState === 'live')
+  return Boolean(stream && remoteVideo.srcObject === stream
+    && stream.getVideoTracks().some((track) => track.readyState === 'live')
     && remoteVideo.readyState >= 2 && remoteVideo.videoWidth > 0);
 }
 
-function restorePendingOldPath(handoff) {
+function restorePendingOldPath(handoff, version) {
   const stream = handoff?.oldStream;
-  if (stream && hasDecodedLiveVideo(stream)) {
-    const metadata = handoff.oldMetadata || {};
-    clearPendingHandoff();
-    incomingScreen = { stream, peerId: handoff.oldParentPeerId, metadata };
-    showRemoteStream(stream, metadata, handoff.oldParentPeerId);
-    viewerAudioDetail.textContent = 'The previous delivery path is active while the room retries the route change.';
-    return true;
+  if (stream && stream.getVideoTracks().some((track) => track.readyState === 'live')) {
+    beginPendingHandoff(handoff.newParentPeerId, handoff.oldParentPeerId, version);
+    return {
+      stream,
+      parentPeerId: handoff.oldParentPeerId,
+      metadata: handoff.oldMetadata || {},
+    };
   }
   if (remoteParentPeerId === handoff?.oldParentPeerId && hasDecodedLiveVideo()) {
     clearPendingHandoff(true);
@@ -794,12 +795,15 @@ async function applyTopology(value) {
   const previousTopology = activeTopology;
   updatePendingHandoffTargets(previousTopology, value);
   const nextParentPeerId = value.parents?.[selfPeerId] || '';
+  let oldPathToRestore = null;
   if (!isHost) {
     const oldParentPeerId = remoteParentPeerId || previousTopology.parents?.[selfPeerId] || '';
     if (pendingHandoff && nextParentPeerId === pendingHandoff.oldParentPeerId) {
-      const restored = restorePendingOldPath(pendingHandoff);
-      if (!restored) {
+      const restored = restorePendingOldPath(pendingHandoff, value.version);
+      if (restored === false) {
         beginPendingHandoff(remoteParentPeerId || nextParentPeerId, nextParentPeerId, value.version);
+      } else if (restored !== true) {
+        oldPathToRestore = restored;
       }
     } else if (pendingHandoff && nextParentPeerId === pendingHandoff.newParentPeerId) {
       beginPendingHandoff(pendingHandoff.oldParentPeerId, nextParentPeerId, value.version);
@@ -812,6 +816,14 @@ async function applyTopology(value) {
   activeTopology = value;
   relayVolunteerCard.dataset.topologyVersion = String(value.version);
   relayVolunteerCard.dataset.expectedParentPeerId = nextParentPeerId;
+  if (oldPathToRestore) {
+    const { stream, parentPeerId, metadata } = oldPathToRestore;
+    incomingScreen = { stream, peerId: parentPeerId, metadata };
+    activeScreenSessionId = metadata.sessionId || '';
+    waitForIncomingVideoTrack(stream, metadata, parentPeerId);
+    showRemoteStream(stream, metadata, parentPeerId);
+    viewerAudioDetail.textContent = 'The previous delivery path is being reactivated; waiting for a decoded frame.';
+  }
   if (!isHost && selfPeerId && value.rootPeerId) {
     for (const [peerId, pending] of [...pendingIncomingScreens]) {
       pendingIncomingScreens.delete(peerId);
@@ -1252,15 +1264,13 @@ function handleScreenHandoffMessage(data, { peerId } = {}) {
     autoBalanceInProgress = true;
     publishTopology('direct').then(async (changed) => {
       if (screenStream && getCurrentPeerIds().includes(peerId)) {
-        if (sourceStreamTargets.has(peerId)) {
-          try { await activeRoom.removeStream(screenStream, { target: peerId }); } catch { /* retry below */ }
-          sourceStreamTargets.delete(peerId);
-        }
+        // The direct edge is deliberately retained during a handoff. Keep it as
+        // the fallback path instead of tearing it down before a replacement frame.
         await reconcileHostStream();
       }
       relayControlDetail.textContent = changed
-        ? 'A viewer did not receive a decoded frame on its new path. Direct delivery was restored temporarily.'
-        : 'A viewer is still waiting for a replacement path; direct delivery is already active.';
+        ? 'The new path did not deliver a decoded frame. Direct routing was applied; viewer recovery is not yet confirmed.'
+        : 'Direct routing is already active; viewer recovery is not yet confirmed.';
     }).catch((error) => {
       relayControlDetail.textContent = error.message || 'Could not restore direct delivery after a handoff failure.';
     }).finally(() => {

@@ -60,6 +60,17 @@ HANDOFF_ACK_TEST_HOOK = r"""
   const prototype = HTMLVideoElement.prototype;
   const nativeCallback = prototype.requestVideoFrameCallback;
   if (typeof nativeCallback !== 'function') return;
+  window.__decodedFrameCount = 0;
+  window.__startDecodedFrameCounter = () => {
+    const video = document.querySelector('#remoteVideo');
+    const onFrame = (_now, metadata) => {
+      window.__decodedFrameCount += 1;
+      window.__lastDecodedMediaTime = metadata.mediaTime;
+      nativeCallback.call(video, onFrame);
+    };
+    nativeCallback.call(video, onFrame);
+    return true;
+  };
   prototype.requestVideoFrameCallback = function (callback) {
     if (this.id === 'remoteVideo' && window.__holdHandoffFrameAck) {
       window.__heldHandoffFrameAcks.push(callback);
@@ -285,9 +296,16 @@ class RelayAcceptanceTests(unittest.TestCase):
         )
         self.assertGreater(held_ack_count, 0, 'the handoff acknowledgement was not held')
 
+        host_peer_id = host.locator('#relayVolunteerCard').get_attribute('data-peer-id')
+        self.assertTrue(host_peer_id, 'host peer ID was not published')
+        for guest in guests:
+            self.assertTrue(guest.evaluate('window.__startDecodedFrameCounter()'))
+            guest.wait_for_function('window.__decodedFrameCount > 0', timeout=10_000)
+        frame_baselines = [guest.evaluate('window.__decodedFrameCount') for guest in guests]
+
         try:
             host.wait_for_function(
-                "document.querySelector('#relayControlDetail').textContent.includes('Direct delivery was restored temporarily')",
+                "document.querySelector('#relayControlDetail').textContent.includes('Direct routing was applied')",
                 timeout=25_000,
             )
         except Exception:
@@ -296,6 +314,36 @@ class RelayAcceptanceTests(unittest.TestCase):
                 'viewerDetails': [guest.locator('#viewerAudioDetail').inner_text() for guest in guests],
                 'pageErrors': self.page_errors,
             })
+
+        for index, (guest, baseline) in enumerate(zip(guests, frame_baselines), start=1):
+            try:
+                guest.wait_for_function(
+                    """expected => {
+                      const video = document.querySelector('#remoteVideo');
+                      const liveVideo = video.srcObject?.getVideoTracks()
+                        .some(track => track.readyState === 'live');
+                      return window.__decodedFrameCount >= expected.baseline + 5
+                        && video.dataset.parentPeerId === expected.hostPeerId
+                        && liveVideo && !video.hidden && video.readyState >= 2 && video.videoWidth > 0;
+                    }""",
+                    arg={'baseline': baseline, 'hostPeerId': host_peer_id},
+                    timeout=20_000,
+                )
+            except Exception:
+                self.fail('viewer %d did not decode new frames after direct fallback: %r' % (
+                    index,
+                    {
+                        'route': host.locator('#relayControlDetail').inner_text(),
+                        'framesBefore': baseline,
+                        'framesAfter': guest.evaluate('window.__decodedFrameCount'),
+                        'video': guest.locator('#remoteVideo').evaluate(
+                            "v => ({hidden:v.hidden,ready:v.readyState,width:v.videoWidth,time:v.currentTime,"
+                            "streamActive:v.srcObject?.active,tracks:v.srcObject?.getTracks().map(t => ({kind:t.kind,state:t.readyState}))})"
+                        ),
+                        'detail': guest.locator('#viewerAudioDetail').inner_text(),
+                        'pageErrors': self.page_errors,
+                    },
+                ))
         self.assert_no_page_errors()
 
     def test_relay_departure_during_handoff_keeps_remaining_viewers_live(self):
