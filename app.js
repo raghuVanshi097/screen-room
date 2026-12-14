@@ -4,6 +4,7 @@ import {
   updateAutoHostCapacity,
   updateAutoRelayCapacity,
 } from './capacity.mjs';
+import { reconcileStreamTargets } from './stream-routing.mjs';
 
 const APP_ID = 'raghuvanshi097/webrtc-watch-party';
 const TRYSTERO_MODULE = 'https://esm.run/trystero@0.27.0';
@@ -505,52 +506,19 @@ function refreshRelayOptions() {
 async function reconcileOutgoingStream(stream, currentTargets, desiredTargets, metadata) {
   if (!activeRoom || !stream) return false;
   const room = activeRoom;
-  const addedTargets = [];
-  let failedPeerId = '';
-
-  // Do not tear down the old route unless every replacement edge can be added.
-  for (const peerId of desiredTargets) {
-    if (currentTargets.has(peerId)) continue;
-    try {
-      await room.addStream(stream, { target: peerId, metadata });
-      if (activeRoom !== room) {
-        try { await room.removeStream(stream, { target: peerId }); } catch { /* old room is closing */ }
-        return false;
-      }
-      currentTargets.add(peerId);
-      addedTargets.push(peerId);
-    } catch (error) {
-      failedPeerId = peerId;
+  return reconcileStreamTargets({
+    currentTargets,
+    desiredTargets,
+    addTarget: (peerId) => room.addStream(stream, { target: peerId, metadata }),
+    removeTarget: (peerId) => room.removeStream(stream, { target: peerId }),
+    isCurrent: () => activeRoom === room,
+    isPeerConnected: (peerId) => getCurrentPeerIds().includes(peerId),
+    onAddError: (peerId, error) => {
       if (isHost && activeRoom === room) {
         hostShareDetail.textContent = `Could not send to ${formatPeerId(peerId)}: ${error.message || 'connection error'}`;
       }
-      break;
-    }
-  }
-
-  if (failedPeerId) {
-    for (const peerId of addedTargets) {
-      try { await room.removeStream(stream, { target: peerId }); } catch { /* keep the previous route if rollback fails */ }
-      if (activeRoom === room) currentTargets.delete(peerId);
-    }
-    return false;
-  }
-
-  let removalFailed = false;
-  for (const peerId of [...currentTargets]) {
-    if (desiredTargets.has(peerId)) continue;
-    try {
-      await room.removeStream(stream, { target: peerId });
-    } catch {
-      if (activeRoom === room && getCurrentPeerIds().includes(peerId)) {
-        removalFailed = true;
-        continue;
-      }
-    }
-    if (activeRoom !== room) return false;
-    currentTargets.delete(peerId);
-  }
-  return !removalFailed;
+    },
+  });
 }
 
 function clearStreamReconcileRetry() {

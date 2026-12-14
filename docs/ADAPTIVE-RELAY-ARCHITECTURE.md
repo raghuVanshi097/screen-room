@@ -130,7 +130,9 @@ A blank cap does not mean unlimited capacity. It means “estimate and probe cau
 - Direct overflow is preserved if relay capacity is insufficient.
 - The diagnostics panel reports direct peer state, send/receive estimates, RTT, video FPS, packet loss, and encoder limitation reason.
 - `capacity.mjs` contains pure helpers for optional caps, safe child slots, and host/relay capacity learning; `tests/capacity.test.mjs` covers those transitions.
-- README documents relay testing and current limitations.
+- `stream-routing.mjs` contains the outgoing-edge reconciliation helper; `tests/stream-routing.test.mjs` covers replacement-add rollback, retry, removal retry, and room changes during async setup.
+- `tests/relay_acceptance.py` is a checked-in Playwright/Chromium suite for relay opt-out during manual hold and guest join during manual hold. Install its pinned dependency from `tests/requirements-browser.txt`.
+- README documents automated and manual relay testing plus current limitations.
 
 ### Not done / known limitations
 
@@ -140,7 +142,7 @@ A blank cap does not mean unlimited capacity. It means “estimate and probe cau
 - **No automatic media quality reduction:** no sender `maxBitrate`/resolution policy is applied. Upload budgets influence placement only.
 - **No guaranteed handoff/recovery:** parent changes now overlap old and new sends where possible and keep the last frame visible, but there is no receiver acknowledgement/commit protocol or general alternate-parent search. Short freezes can still occur during route changes or relay failure.
 - **No hard upload enforcement:** user budgets are advisory inputs. WebRTC congestion control and shared network use can cause actual rates to differ.
-- **Limited validation:** Playwright tests used isolated contexts on one machine and synthetic canvas capture. They verify route behavior, not WAN latency, actual screen-picker behavior, or real shared audio quality.
+- **Limited validation:** The checked-in Playwright suite uses isolated contexts on one machine and synthetic canvas capture. It verifies selected route behavior, not WAN latency, actual screen-picker behavior, or real shared audio quality.
 - **External services remain:** Trystero public signaling relays and default STUN are used; TURN is not configured. Test runs logged some signaling WebSocket 403/503 responses even though sessions connected.
 
 ## Infrastructure, authority, and privacy
@@ -153,7 +155,7 @@ A blank cap does not mean unlimited capacity. It means “estimate and probe cau
 
 ## Validation performed
 
-The following are observations reported from Playwright/Chromium runs by the project owner. They are useful integration checks, not controlled WAN benchmarks.
+The following are observations from checked-in tests and Playwright/Chromium runs. They are useful integration checks, not controlled WAN benchmarks.
 
 ### Direct baseline
 
@@ -180,6 +182,8 @@ The following are observations reported from Playwright/Chromium runs by the pro
 ### New default-eligible / optional-cap implementation
 
 - Seven pure capacity tests pass: optional cap parsing, cap-to-slot calculation, healthy-load growth, no-traffic protection, overload backoff/recovery, BWE-pressure handling, and host capacity learning.
+- Four stream-routing tests pass: failed replacement adds roll back partial additions, retries keep the old edge until setup succeeds, failed removals stay tracked, and room changes clean up newly added edges.
+- Two checked-in Playwright tests pass with synthetic capture: opting out an active relay during the manual-route hold stops its RTP send and triggers a host replan; joining a new guest during that hold adds them to the live route. Both assert decoded video and no page-level JavaScript errors.
 - Headless Playwright/Chromium with four isolated contexts (host plus three guests) confirmed the default UI: all guests eligible, host auto-balancing enabled, and host/relay caps blank. A synthetic moving canvas reached all guests in direct mode. The test then set the host cap to 0.25 Mbps to force pressure while leaving relay caps blank; automatic relay routing activated in successful runs.
 - Relay reports increased one relay's assignment from one child to two after sustained forwarding. With the deliberately low host cap, the status showed a projected root rate around 600 kbps above the safe target around 188 kbps; the P2P path still delivered, but the configured target was infeasible even for one source copy. Some repeated runs did not find a feasible relay within the timeout, correctly reporting no eligible estimated headroom.
 - Before the handoff fix, one opt-out run showed a viewer without decoded frames for roughly 18–21 seconds. The handoff now snapshots the last frame, keeps old edges until replacement adds succeed, retries failed stream reconciliation with bounded backoff, and clears a stalled visual handoff after 15 seconds.
@@ -190,7 +194,7 @@ The following are observations reported from Playwright/Chromium runs by the pro
 
 ## Recommended next steps
 
-1. **Make the browser regression repeatable:** Save a Playwright test for four isolated contexts and cover direct delivery, auto route activation, capacity growth/backoff, opt-out while the manual-route hold is active, peer joins during a hold, failed stream adds, and no-feasible-capacity behavior. Assert forwarding stops locally on opt-out, video is decoded by every viewer, and capture `pageerror` plus signaling logs. The recent browser runs were throwaway scripts, not a checked-in integration suite.
+1. **Expand the browser regression suite:** Add relay departure during handoff, stream stop/restart, no-feasible-capacity status, and repeated opt-out/re-enable cases. Capture/classify signaling console errors as well as `pageerror`; helper tests already cover failed edge setup, rollback, and retry.
 2. **Finish handoff safety:** The current overlap/last-frame fix reduces visible gaps but does not confirm that the new parent has delivered a decodable frame. Add a prepare/ack/commit (or equivalent) handoff: keep the old parent until the viewer confirms the new path, abort/retry on timeout, and bound stale-frame display. Test parent failure and opt-out during forwarding.
 3. **Capacity edge cases:** Test a set host cap, a set relay cap below stream rate, a relay reporting zero slots, recovery after cooldown, and no feasible relay route. Confirm that the controller reports when even one source copy exceeds the host target rather than implying the target is met.
 4. **Controlled A/B and real WAN:** Use a deterministic moving source for direct versus auto routing, then actual `getDisplayMedia()` and audio with host, relay, and leaf on separate networks. Record host/relay egress, receive FPS/loss, added delay, freezes, and rejoin time.

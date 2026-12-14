@@ -44,7 +44,26 @@ For a useful comparison, test with 1, 3, and 7 viewers on the same host/network,
 
 To test the experimental tree, guests are eligible to relay by default; uncheck **Allow this browser to relay** to opt out. On the host, automatic balancing is enabled by default but starts in direct mode and waits for sustained pressure. Optional host and forwarding caps can be left blank for cautious automatic estimation or set as placement ceilings. The host can also select two eligible peers and click **Apply two-relay test**. Relay health reports arrive about every four seconds. With no cap, each relay starts at one child and cautiously adds capacity after sustained healthy forwarding; pressure reduces its estimate. The host learns a safe observed send level and uses headroom when planning root branches. Direct mode is restored only after sustained estimated headroom. These are prototype heuristics: estimates are not hard network shapers, and no-cap mode cannot know other household traffic. The app still uses at most two relays and does not lower capture quality automatically. Use only trusted test rooms. Old room links created before host-role links were introduced may need to be recreated.
 
-## Testing
+## Automated tests
+
+The helper tests use Node's built-in assertions:
+
+```sh
+node --experimental-modules tests/capacity.test.mjs
+node --experimental-modules tests/stream-routing.test.mjs
+```
+
+The relay acceptance tests use Python Playwright, Chromium, and the public Trystero signaling service. They use synthetic canvas capture (not the browser's real screen picker):
+
+```sh
+python -m pip install -r tests/requirements-browser.txt
+python -m playwright install chromium
+python tests/relay_acceptance.py
+```
+
+The browser suite checks relay opt-out during the manual-route hold and a guest joining during that hold. It requires internet access to the third-party signaling service and is an integration check, not a WAN benchmark.
+
+## Manual testing
 
 1. Deploy or serve the site on `localhost`.
 2. Open it in two or more different browser profiles or devices. (A private/incognito window is useful for same-computer tests.)
