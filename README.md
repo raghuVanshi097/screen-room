@@ -20,8 +20,8 @@ This is a static site; there is no Node application server or build step. Use an
 - The static frontend is hosted on GitHub Pages.
 - Trystero (loaded from `esm.run`) handles room discovery/signaling and WebRTC peer connections.
 - The host starts capture only after pressing **Share screen + audio** and approving the browser's picker.
-- Direct delivery remains the default. The room also has an experimental two-relay mode: two guests explicitly opt in, the host assigns them, and each forwards the screen only to its assigned viewers.
-- The current prototype is capped at eight people total (one host plus up to seven viewers). Peer-to-peer upload demand is redistributed to opted-in relays; it is not eliminated. Eight is a test limit, not a guarantee of smooth playback for every group.
+- Direct delivery remains the initial route. Automatic balancing is enabled by default and may assign any eligible guest to forward the screen; guests are eligible by default but can opt out at any time.
+- The current prototype is capped at eight people total (one host plus up to seven viewers) and uses at most two relays. Peer-to-peer upload demand is redistributed to relays; it is not eliminated. Eight is a test limit, not a guarantee of smooth playback for every group.
 - Invite links contain a private key in the URL fragment; treat them like secrets.
 
 This app depends on public third-party Trystero signaling relays and default STUN services. Those services are outside GitHub and have no availability guarantee. Some firewalls/NATs require TURN, which is not configured in this MVP.
@@ -31,7 +31,7 @@ This app depends on public third-party Trystero signaling relays and default STU
 - Use a current desktop browser and HTTPS (GitHub Pages provides HTTPS).
 - Screen capture always requires a user action and browser permission. The host chooses the screen, window, or tab; the app cannot choose silently.
 - Audio capture depends on browser, operating system, and the selected share source. Select a tab and enable its audio option where available. The viewer may need to click **Enable sound** because browsers can block audible autoplay.
-- The host's screen and captured audio are sent to guests directly or through opted-in relay guests. Close private windows and notifications before sharing; treat relays as trusted viewers.
+- The host's screen and captured audio are sent to guests directly or through relay guests (eligible by default, with an opt-out). Close private windows and notifications before sharing; treat relays as trusted viewers.
 - The guest can watch and use the video player's local controls (volume/fullscreen); this app does not give the guest remote mouse or keyboard control.
 - Protected streaming services may block capture. This project does not attempt to bypass those protections.
 - No screen recording, account, persistent room database, or chat is included.
@@ -42,7 +42,7 @@ The room view includes a **Network diagnostics** panel for recording a direct-de
 
 For a useful comparison, test with 1, 3, and 7 viewers on the same host/network, keep a moving screen visible while capturing, and record the host's aggregate send rate and each viewer's receive rate. A static desktop may naturally transmit very little, so do not treat a low instantaneous bitrate as a broken connection.
 
-To test the experimental tree, have two guests check **Allow this browser to relay**, set each forwarding upload cap, then select both peers on the host and click **Apply two-relay test**. Compare the host and relay send rates with direct mode. **Enable automatic balancing** to allow route changes: it reacts after three consecutive 2-second samples at 80% of the host budget or a bandwidth/CPU encoder limit. For example, with a measured direct send near 1.29 Mbps, a 1.5 Mbps host budget should exercise the load trigger; the default is 2 Mbps. Relay load reports arrive about every four seconds; capacity-aware placement reserves headroom and sends overflow directly. Direct mode is restored only after the estimated direct load stays below 55% of budget for about 20 seconds. These are prototype heuristics; the host upload budget and guest relay caps are conservative targets, not hard network shapers. Auto mode currently uses at most two relays and does not lower capture quality automatically. Use only trusted test rooms. Old room links created before host-role links were introduced may need to be recreated.
+To test the experimental tree, guests are eligible to relay by default; uncheck **Allow this browser to relay** to opt out. On the host, automatic balancing is enabled by default but starts in direct mode and waits for sustained pressure. Optional host and forwarding caps can be left blank for cautious automatic estimation or set as placement ceilings. The host can also select two eligible peers and click **Apply two-relay test**. Relay health reports arrive about every four seconds. With no cap, each relay starts at one child and cautiously adds capacity after sustained healthy forwarding; pressure reduces its estimate. The host learns a safe observed send level and uses headroom when planning root branches. Direct mode is restored only after sustained estimated headroom. These are prototype heuristics: estimates are not hard network shapers, and no-cap mode cannot know other household traffic. The app still uses at most two relays and does not lower capture quality automatically. Use only trusted test rooms. Old room links created before host-role links were introduced may need to be recreated.
 
 ## Testing
 

@@ -1,3 +1,10 @@
+import {
+  capacitySlotsFromCap,
+  parseOptionalMbps,
+  updateAutoHostCapacity,
+  updateAutoRelayCapacity,
+} from './capacity.mjs';
+
 const APP_ID = 'raghuvanshi097/webrtc-watch-party';
 const TRYSTERO_MODULE = 'https://esm.run/trystero@0.27.0';
 
@@ -67,9 +74,13 @@ let lastAutoEvaluationAt = 0;
 let lastRelayMetricsSentAt = 0;
 let autoManualOverrideUntil = 0;
 let autoBalanceInProgress = false;
+let autoHostCapacityState = { maxHealthySendBps: 0, healthySamples: 0, pressureSamples: 0, lastAdjustedAt: 0 };
+let autoRelayCapacityState = { slots: 1, healthySamples: 0, pressureSamples: 0, lastAdjustedAt: 0, recoverySamples: 0 };
 let incomingScreen = null;
 let pendingIncomingScreens = new Map();
 let remoteParentPeerId = '';
+let pendingParentPeerId = '';
+let handoffTimeout = null;
 let sourceStreamTargets = new Set();
 let forwardedStreamTargets = new Set();
 let forwardedStream = null;
@@ -357,14 +368,18 @@ function getChildrenFor(peerId, topology = activeTopology) {
     .map(([childPeerId]) => childPeerId);
 }
 
+function getHostUploadCapBps() {
+  const capMbps = parseOptionalMbps(hostUploadBudget.value);
+  return capMbps == null ? null : capMbps * 1_000_000;
+}
+
 function getHostUploadBudgetBps() {
-  const value = Number(hostUploadBudget.value);
-  return Math.min(100, Math.max(0.25, Number.isFinite(value) ? value : 2)) * 1_000_000;
+  return getHostUploadCapBps() ?? autoHostCapacityState.maxHealthySendBps * 1.2;
 }
 
 function getRelayUploadCapBps(peerId) {
-  const consent = relayConsentByPeer.get(peerId);
-  return Math.min(100, Math.max(0.25, Number(consent?.uploadCapMbps) || 2)) * 1_000_000;
+  const capMbps = relayConsentByPeer.get(peerId)?.uploadCapMbps;
+  return capMbps == null ? null : Math.min(100, Math.max(0.25, Number(capMbps))) * 1_000_000;
 }
 
 function median(values) {
@@ -383,16 +398,31 @@ function estimateSourceBitrate() {
 }
 
 function getRelaySafeChildSlots(peerId, sourceBps, now = Date.now()) {
-  if (!sourceBps) return Number.POSITIVE_INFINITY;
   const record = relayConsentByPeer.get(peerId);
-  const configuredCap = getRelayUploadCapBps(peerId);
-  let safeShare = 0.75;
   const telemetry = record?.telemetry;
-  if (telemetry && now - telemetry.receivedAt < 12_000) {
-    if (telemetry.qualityLimit === 'bandwidth' || telemetry.qualityLimit === 'cpu') safeShare = 0.4;
-    if (telemetry.outgoingBps > configuredCap * 0.8) safeShare = Math.min(safeShare, 0.5);
+  const freshTelemetry = telemetry && now - telemetry.receivedAt < 16_000 ? telemetry : null;
+  const configuredCap = getRelayUploadCapBps(peerId);
+  const learnedSlots = freshTelemetry && Number.isInteger(freshTelemetry.capacitySlots)
+    ? Math.max(0, freshTelemetry.capacitySlots)
+    : record?.telemetry ? 1
+      : Number.isInteger(record?.capacitySlots) ? Math.max(0, record.capacitySlots) : 1;
+  if (configuredCap == null || !sourceBps) return learnedSlots;
+  let safeShare = 0.75;
+  if (freshTelemetry) {
+    if (freshTelemetry.qualityLimit === 'bandwidth' || freshTelemetry.qualityLimit === 'cpu') safeShare = 0.4;
+    if (freshTelemetry.outgoingBps > configuredCap * 0.8) safeShare = Math.min(safeShare, 0.5);
   }
-  return Math.max(0, Math.floor((configuredCap * safeShare) / sourceBps));
+  const budgetSlots = capacitySlotsFromCap(configuredCap * safeShare, sourceBps, 1);
+  return Math.min(budgetSlots, learnedSlots);
+}
+
+function relayTelemetryIsPressure(peerId, now = Date.now()) {
+  const telemetry = relayConsentByPeer.get(peerId)?.telemetry;
+  if (!telemetry || now - telemetry.receivedAt > 16_000) return false;
+  const capBps = getRelayUploadCapBps(peerId);
+  return telemetry.qualityLimit === 'bandwidth' || telemetry.qualityLimit === 'cpu'
+    || telemetry.bweLimited === true
+    || (capBps != null && telemetry.outgoingBps > capBps * 0.8);
 }
 
 function chooseAutoRelays(sourceBps) {
@@ -405,27 +435,36 @@ function chooseAutoRelays(sourceBps) {
     .sort(([aId, a], [bId, b]) => {
       const aTelemetry = a.telemetry && Date.now() - a.telemetry.receivedAt < 12_000 ? a.telemetry : null;
       const bTelemetry = b.telemetry && Date.now() - b.telemetry.receivedAt < 12_000 ? b.telemetry : null;
-      const aHealth = aTelemetry && (aTelemetry.qualityLimit === 'bandwidth' || aTelemetry.qualityLimit === 'cpu'
-        || aTelemetry.outgoingBps > getRelayUploadCapBps(aId) * 0.8) ? 0 : 1;
-      const bHealth = bTelemetry && (bTelemetry.qualityLimit === 'bandwidth' || bTelemetry.qualityLimit === 'cpu'
-        || bTelemetry.outgoingBps > getRelayUploadCapBps(bId) * 0.8) ? 0 : 1;
+      const aHealth = aTelemetry && relayTelemetryIsPressure(aId) ? 0 : 1;
+      const bHealth = bTelemetry && relayTelemetryIsPressure(bId) ? 0 : 1;
+      const aActive = activeTopology.mode === 'two-relay' && activeTopology.relayPeerIds.includes(aId) ? 1 : 0;
+      const bActive = activeTopology.mode === 'two-relay' && activeTopology.relayPeerIds.includes(bId) ? 1 : 0;
       return bHealth - aHealth
         || getRelaySafeChildSlots(bId, sourceBps) - getRelaySafeChildSlots(aId, sourceBps)
+        || bActive - aActive
         || (latestPeerStats.get(aId)?.rttMs ?? Infinity) - (latestPeerStats.get(bId)?.rttMs ?? Infinity);
     })
     .map(([peerId]) => peerId);
 
   const guestCount = connected.length;
+  const hostBudgetBps = getHostUploadBudgetBps();
+  const hostBranchLimit = hostBudgetBps > 0
+    ? Math.floor((hostBudgetBps * 0.75) / sourceBps)
+    : guestCount;
   let bestRelays = [];
   let bestRootBranches = guestCount;
+  let bestMeetsHostTarget = false;
   for (let count = 1; count <= Math.min(2, candidates.length); count++) {
     const relays = candidates.slice(0, count);
     const leaves = Math.max(0, guestCount - count);
     const relaySlots = relays.reduce((sum, peerId) => sum + getRelaySafeChildSlots(peerId, sourceBps), 0);
     const rootBranches = count + Math.max(0, leaves - relaySlots);
-    if (rootBranches < bestRootBranches) {
+    const meetsHostTarget = rootBranches <= hostBranchLimit;
+    if ((meetsHostTarget && !bestMeetsHostTarget)
+      || (meetsHostTarget === bestMeetsHostTarget && rootBranches < bestRootBranches)) {
       bestRootBranches = rootBranches;
       bestRelays = relays;
+      bestMeetsHostTarget = meetsHostTarget;
     }
   }
   return bestRootBranches < guestCount ? bestRelays : [];
@@ -444,7 +483,7 @@ function refreshRelayOptions() {
     select.replaceChildren();
     const placeholder = document.createElement('option');
     placeholder.value = '';
-    placeholder.textContent = willing.length ? 'Choose an opted-in guest' : 'No guests opted in';
+    placeholder.textContent = willing.length ? 'Choose an eligible guest' : 'No eligible guests';
     select.append(placeholder);
     for (const peerId of willing) {
       const option = document.createElement('option');
@@ -460,11 +499,7 @@ function refreshRelayOptions() {
 
 async function reconcileOutgoingStream(stream, currentTargets, desiredTargets, metadata) {
   if (!activeRoom || !stream) return;
-  for (const peerId of [...currentTargets]) {
-    if (desiredTargets.has(peerId)) continue;
-    try { await activeRoom.removeStream(stream, { target: peerId }); } catch { /* peer may have left */ }
-    currentTargets.delete(peerId);
-  }
+  // Establish new edges before removing old ones so parent changes have a chance to overlap.
   for (const peerId of desiredTargets) {
     if (currentTargets.has(peerId)) continue;
     try {
@@ -473,6 +508,11 @@ async function reconcileOutgoingStream(stream, currentTargets, desiredTargets, m
     } catch (error) {
       if (isHost) hostShareDetail.textContent = `Could not send to ${formatPeerId(peerId)}: ${error.message || 'connection error'}`;
     }
+  }
+  for (const peerId of [...currentTargets]) {
+    if (desiredTargets.has(peerId)) continue;
+    try { await activeRoom.removeStream(stream, { target: peerId }); } catch { /* peer may have left */ }
+    currentTargets.delete(peerId);
   }
 }
 
@@ -497,20 +537,18 @@ async function reconcileRelayStream() {
   if (!activeRoom || isHost || !selfPeerId) return;
   const expectedParent = activeTopology.parents?.[selfPeerId];
   const receivedFromExpectedParent = incomingScreen && incomingScreen.peerId === expectedParent;
-  const stream = receivedFromExpectedParent ? incomingScreen.stream : null;
-
-  if (forwardedStream && forwardedStream !== stream) {
-    await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
-    forwardedStream = null;
-  }
-  const desired = new Set(stream ? getChildrenFor(selfPeerId).filter((peerId) => peerId !== expectedParent) : []);
-  if (!stream || desired.size === 0) {
-    if (forwardedStream) await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
-    forwardedStream = null;
+  if (!receivedFromExpectedParent) {
+    // Keep the old upstream and its existing children alive while the replacement path is negotiated.
+    if (!incomingScreen && forwardedStream) {
+      await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
+      forwardedStream = null;
+      forwardedStreamTargets = new Set();
+    }
     return;
   }
 
-  forwardedStream = stream;
+  const stream = incomingScreen.stream;
+  const desired = new Set(getChildrenFor(selfPeerId).filter((peerId) => peerId !== expectedParent));
   const incomingMetadata = incomingScreen.metadata || {};
   const metadata = {
     kind: 'screen',
@@ -519,6 +557,26 @@ async function reconcileRelayStream() {
     topologyVersion: activeTopology.version,
     hopCount: (Number(incomingMetadata.hopCount) || 0) + 1,
   };
+
+  if (forwardedStream && forwardedStream !== stream) {
+    const oldStream = forwardedStream;
+    const oldTargets = forwardedStreamTargets;
+    const newTargets = new Set();
+    if (desired.size) await reconcileOutgoingStream(stream, newTargets, desired, metadata);
+    await reconcileOutgoingStream(oldStream, oldTargets, new Set(), {});
+    forwardedStream = desired.size ? stream : null;
+    forwardedStreamTargets = desired.size ? newTargets : new Set();
+    return;
+  }
+
+  if (!stream || desired.size === 0) {
+    if (forwardedStream) await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
+    forwardedStream = null;
+    forwardedStreamTargets = new Set();
+    return;
+  }
+
+  forwardedStream = stream;
   await reconcileOutgoingStream(stream, forwardedStreamTargets, desired, metadata);
 }
 
@@ -537,7 +595,12 @@ async function applyTopology(value) {
       if (value.mode === 'two-relay') {
         const rootTargets = getChildrenFor(selfPeerId, value);
         const directOverflow = rootTargets.filter((peerId) => !value.relayPeerIds.includes(peerId)).length;
-        relayControlDetail.textContent = `Relay routing active · ${value.relayPeerIds.length} relays · host has ${rootTargets.length} outgoing branches (${directOverflow} direct overflow).`;
+        const sourceBps = estimateSourceBitrate();
+        const targetBps = getHostUploadBudgetBps() * 0.75;
+        const projectedRootBps = sourceBps * rootTargets.length;
+        const budgetNote = sourceBps > 0 && targetBps > 0 && projectedRootBps > targetBps
+          ? ` · estimated host branches ${formatRate(projectedRootBps)} exceed safe target ${formatRate(targetBps)}` : '';
+        relayControlDetail.textContent = `Relay routing active · ${value.relayPeerIds.length} relays · host has ${rootTargets.length} outgoing branches (${directOverflow} direct overflow)${budgetNote}.`;
       } else {
         relayControlDetail.textContent = 'Direct delivery is active.';
       }
@@ -547,9 +610,17 @@ async function applyTopology(value) {
     return;
   }
 
-  if (remoteParentPeerId && activeTopology.parents[selfPeerId] !== remoteParentPeerId) {
-    clearRemoteStream(remoteStream, 'Changing delivery path…');
-    incomingScreen = null;
+  const expectedParent = activeTopology.parents[selfPeerId] || '';
+  if (remoteParentPeerId && expectedParent && expectedParent !== remoteParentPeerId) {
+    pendingParentPeerId = expectedParent;
+    clearTimeout(handoffTimeout);
+    viewerAudioDetail.textContent = 'Changing delivery path. Keeping the last received frame until the new stream arrives.';
+    handoffTimeout = setTimeout(() => {
+      if (pendingParentPeerId !== expectedParent || remoteParentPeerId === expectedParent) return;
+      incomingScreen = null;
+      clearRemoteStream(remoteStream, 'The replacement path did not connect. Waiting for the host to restore the stream.');
+      reconcileRelayStream().catch(() => {});
+    }, 15_000);
   }
   const children = getChildrenFor(selfPeerId);
   relayVolunteerCard.hidden = false;
@@ -557,8 +628,8 @@ async function applyTopology(value) {
     ? `This browser is forwarding to ${children.length} viewer${children.length === 1 ? '' : 's'}.`
     : 'This browser is not currently forwarding the screen.';
   relayVolunteerCard.querySelector('small').textContent = relayConsentCheckbox.checked
-    ? `${relayState} Your upload budget guides placement; it is not a hard bandwidth limiter.`
-    : 'It forwards the host’s screen to assigned viewers. The upload budget guides placement; it is not a hard bandwidth limiter.';
+    ? `${relayState} With no cap, capacity is estimated and adjusted gradually. You can opt out at any time.`
+    : 'This browser is not eligible to forward the screen. You can re-enable relaying at any time.';
   await reconcileRelayStream();
 }
 
@@ -573,12 +644,12 @@ async function publishTopology(mode, relayPeerIds = [], options = {}) {
       && relayConsentByPeer.get(peerId)?.allow === true);
     const allowedRelayCount = options.allowSingle ? relays.length >= 1 && relays.length <= 2 : relays.length === 2;
     if (!allowedRelayCount) throw new Error(options.allowSingle
-      ? 'No connected opted-in relay has enough headroom.'
-      : 'Choose two connected guests who have opted in to relay.');
+      ? 'No connected eligible relay has enough estimated headroom.'
+      : 'Choose two connected guests who are eligible to relay.');
     for (const relayPeerId of relays) parents[relayPeerId] = selfPeerId;
     const leaves = peers.filter((peerId) => !relays.includes(peerId)).sort();
     const sourceBps = options.capacityAware ? estimateSourceBitrate() : 0;
-    if (options.capacityAware && sourceBps > 0) {
+    if (options.capacityAware) {
       const childCounts = new Map(relays.map((peerId) => [peerId, 0]));
       const slotLimits = new Map(relays.map((peerId) => [peerId, getRelaySafeChildSlots(peerId, sourceBps)]));
       for (const peerId of leaves) {
@@ -627,18 +698,9 @@ async function publishTopology(mode, relayPeerIds = [], options = {}) {
   return true;
 }
 
-function relayTelemetryIsPressure(peerId, now = Date.now()) {
-  const telemetry = relayConsentByPeer.get(peerId)?.telemetry;
-  if (!telemetry || now - telemetry.receivedAt > 12_000) return false;
-  const capBps = getRelayUploadCapBps(peerId);
-  return telemetry.qualityLimit === 'bandwidth' || telemetry.qualityLimit === 'cpu'
-    || telemetry.outgoingBps > capBps * 0.8;
-}
-
 function reportRelayMetrics(entries, totalSend) {
   const now = Date.now();
-  if (isHost || !relayConsentCheckbox.checked || !relayMetricsAction
-    || !activeTopology.relayPeerIds.includes(selfPeerId)
+  if (isHost || !relayConsentCheckbox.checked || !relayMetricsAction || !activeTopology.rootPeerId
     || now - lastRelayMetricsSentAt < 4000) return;
   const parentPeerId = activeTopology.parents[selfPeerId];
   const parentStats = entries.find((entry) => entry.peerId === parentPeerId);
@@ -647,12 +709,32 @@ function reportRelayMetrics(entries, totalSend) {
   const qualityLimit = childStats.some((entry) => entry.qualityLimit === 'bandwidth')
     ? 'bandwidth'
     : childStats.some((entry) => entry.qualityLimit === 'cpu') ? 'cpu' : 'none';
+  const bweLimited = childStats.some((entry) => entry.availableOutgoingBps > 0
+    && entry.sendBps >= entry.availableOutgoingBps * 0.9);
+  const sourceBps = parentStats?.receiveBps || 0;
+  const configuredCapBps = getRelayUploadCapBps(selfPeerId);
+  const roomChildLimit = Math.max(1, getCurrentPeerIds().length - 1);
+  const maxSlots = configuredCapBps != null && sourceBps > 0
+    ? Math.min(roomChildLimit, capacitySlotsFromCap(configuredCapBps, sourceBps))
+    : roomChildLimit;
+  autoRelayCapacityState = updateAutoRelayCapacity(autoRelayCapacityState, {
+    now,
+    childCount: childIds.length,
+    maxSlots,
+    outgoingBps: totalSend,
+    configuredCapBps,
+    qualityLimit,
+    bweLimited,
+  });
   lastRelayMetricsSentAt = now;
   relayMetricsAction.send({
     outgoingBps: totalSend,
-    sourceBps: parentStats?.receiveBps || 0,
+    sourceBps,
     qualityLimit,
+    bweLimited,
     childCount: childIds.length,
+    capacitySlots: autoRelayCapacityState.slots,
+    topologyVersion: activeTopology.version,
   }, { target: activeTopology.rootPeerId }).catch(() => {});
 }
 
@@ -661,19 +743,31 @@ async function evaluateAutoBalance(entries, totalSend) {
   const now = Date.now();
   if (now - lastAutoEvaluationAt < 1800 || now < autoManualOverrideUntil) return;
   lastAutoEvaluationAt = now;
-  const budgetBps = getHostUploadBudgetBps();
+  const configuredBudgetBps = getHostUploadCapBps();
   const hostLimited = entries.some((entry) => entry.qualityLimit === 'bandwidth' || entry.qualityLimit === 'cpu');
+  const hostBweLimited = entries.some((entry) => entry.availableOutgoingBps > 0
+    && entry.sendBps >= entry.availableOutgoingBps * 0.9);
   const streamBps = estimateSourceBitrate();
+  const capacityUpdate = updateAutoHostCapacity(autoHostCapacityState, {
+    now,
+    sendBps: totalSend,
+    sourceBps: streamBps,
+    qualityLimited: hostLimited || hostBweLimited
+      || (configuredBudgetBps != null && totalSend >= configuredBudgetBps * 0.8),
+  });
+  autoHostCapacityState = capacityUpdate.state;
+  const budgetBps = configuredBudgetBps ?? capacityUpdate.budgetBps;
+  const pressureRatio = configuredBudgetBps == null ? 0.9 : 0.8;
 
   if (activeTopology.mode === 'direct') {
-    const pressured = totalSend >= budgetBps * 0.8 || hostLimited;
+    const pressured = hostLimited || hostBweLimited || (budgetBps > 0 && totalSend >= budgetBps * pressureRatio);
     autoPressureSamples = pressured ? autoPressureSamples + 1 : 0;
     if (autoPressureSamples < 3) return;
     const relays = chooseAutoRelays(streamBps);
     if (relays.length < 1) {
       relayControlDetail.textContent = streamBps
-        ? 'Upload pressure detected, but no opted-in relay route fits the host and guest upload budgets. Raise a budget, lower quality, or invite willing relays.'
-        : 'Upload pressure detected; waiting for reliable per-peer bitrate samples before choosing relays.';
+        ? 'Upload pressure detected, but no eligible relay currently has estimated headroom. The stream remains direct; set an optional cap, lower capture quality, or wait for capacity to recover.'
+        : 'Upload pressure detected; waiting for reliable per-peer bitrate samples before selecting relays.';
       autoPressureSamples = 0;
       return;
     }
@@ -682,9 +776,9 @@ async function evaluateAutoBalance(entries, totalSend) {
       const changed = await publishTopology('two-relay', relays, { capacityAware: true, allowSingle: true });
       if (changed) {
         lastAutoTopologyChangeAt = now;
-        relayControlDetail.textContent = 'Auto-balanced: forwarding was enabled after sustained host upload pressure.';
+        relayControlDetail.textContent = 'Auto-balanced: forwarding was enabled after sustained host pressure. Relay capacity will be probed gradually.';
       } else {
-        relayControlDetail.textContent = 'Upload pressure persists, but the current relay assignment cannot offload more viewers. Increase relay upload caps, add willing relays, or lower capture quality.';
+        relayControlDetail.textContent = 'Upload pressure persists, but the current route cannot offload more viewers safely.';
       }
       autoPressureSamples = 0;
     } catch (error) {
@@ -696,7 +790,9 @@ async function evaluateAutoBalance(entries, totalSend) {
   }
 
   const relayPressured = activeTopology.relayPeerIds.some((peerId) => relayTelemetryIsPressure(peerId, now));
-  const pressured = totalSend >= budgetBps * 0.85 || hostLimited || relayPressured;
+  const relayedPressureRatio = configuredBudgetBps == null ? 0.92 : 0.85;
+  const pressured = hostLimited || hostBweLimited || relayPressured
+    || (budgetBps > 0 && totalSend >= budgetBps * relayedPressureRatio);
   autoPressureSamples = pressured ? autoPressureSamples + 1 : 0;
   if (pressured && autoPressureSamples >= 2 && now - lastAutoTopologyChangeAt > 8000) {
     const relays = chooseAutoRelays(streamBps);
@@ -706,7 +802,7 @@ async function evaluateAutoBalance(entries, totalSend) {
         const changed = await publishTopology('two-relay', relays, { capacityAware: true, allowSingle: true });
         if (changed) {
           lastAutoTopologyChangeAt = now;
-          relayControlDetail.textContent = 'Auto-balanced relay branches using the latest upload-capacity reports.';
+          relayControlDetail.textContent = 'Auto-adjusted relay branches using recent capacity reports.';
         } else {
           relayControlDetail.textContent = 'A relay remains constrained, but no alternate assignment can offload more viewers. Increase relay caps, add relays, or lower quality.';
         }
@@ -716,23 +812,13 @@ async function evaluateAutoBalance(entries, totalSend) {
         autoBalanceInProgress = false;
       }
     } else {
-      const currentRelays = activeTopology.relayPeerIds.filter((peerId) =>
-        getCurrentPeerIds().includes(peerId) && relayConsentByPeer.get(peerId)?.allow === true);
-      if (currentRelays.length >= 1) {
-        autoBalanceInProgress = true;
-        try {
-          const changed = await publishTopology('two-relay', currentRelays, { capacityAware: true, allowSingle: true });
-          if (changed) {
-            lastAutoTopologyChangeAt = now;
-            relayControlDetail.textContent = 'Redistributed relay children according to the current upload caps. Some viewers may remain direct if relay capacity is insufficient.';
-          } else {
-            relayControlDetail.textContent = 'Relay pressure persists, but the current upload caps leave no safer branch assignment. Increase a relay cap or lower capture quality.';
-          }
-        } finally {
-          autoBalanceInProgress = false;
-        }
-      } else {
-        relayControlDetail.textContent = 'A relay is constrained, but no replacement relay with spare capacity is available.';
+      autoBalanceInProgress = true;
+      try {
+        await publishTopology('direct');
+        lastAutoTopologyChangeAt = now;
+        relayControlDetail.textContent = 'No eligible relay has safe headroom. Direct delivery is restored; it may still exceed the estimated host capacity.';
+      } finally {
+        autoBalanceInProgress = false;
       }
     }
     autoPressureSamples = 0;
@@ -741,7 +827,9 @@ async function evaluateAutoBalance(entries, totalSend) {
   }
 
   const predictedDirectBps = streamBps * getCurrentPeerIds().length;
-  const canReturnDirect = !pressured && streamBps > 0 && predictedDirectBps < budgetBps * 0.55;
+  const reliefRatio = configuredBudgetBps == null ? 0.75 : 0.55;
+  const canReturnDirect = !pressured && streamBps > 0 && budgetBps > 0
+    && predictedDirectBps < budgetBps * reliefRatio;
   autoReliefSamples = canReturnDirect ? autoReliefSamples + 1 : 0;
   if (autoReliefSamples >= 10 && now - lastAutoTopologyChangeAt > 20_000) {
     autoBalanceInProgress = true;
@@ -749,7 +837,7 @@ async function evaluateAutoBalance(entries, totalSend) {
       const changed = await publishTopology('direct');
       if (changed) {
         lastAutoTopologyChangeAt = now;
-        relayControlDetail.textContent = 'Auto-balanced: direct delivery has had sustained upload headroom.';
+        relayControlDetail.textContent = 'Auto-balanced: direct delivery has sustained estimated headroom.';
       }
       autoReliefSamples = 0;
     } catch (error) {
@@ -760,24 +848,32 @@ async function evaluateAutoBalance(entries, totalSend) {
   }
 }
 
-function queueTopologyRefresh() {
+function queueTopologyRefresh(urgent = false) {
   clearTimeout(topologyRefreshTimer);
   topologyRefreshTimer = setTimeout(async () => {
     if (!isHost || !topologyState) return;
+    if ((autoBalanceCheckbox.checked && Date.now() < autoManualOverrideUntil) || autoBalanceInProgress) return;
+    if (autoBalanceCheckbox.checked && !urgent && Date.now() - lastAutoTopologyChangeAt < 12_000) return;
     try {
       if (activeTopology.mode === 'two-relay') {
         if (autoBalanceCheckbox.checked) {
+          const sourceBps = estimateSourceBitrate();
           const connected = getCurrentPeerIds();
           const retained = activeTopology.relayPeerIds.filter((peerId) =>
-            connected.includes(peerId) && relayConsentByPeer.get(peerId)?.allow === true);
-          const relays = retained.length ? retained : chooseAutoRelays(estimateSourceBitrate());
-          if (relays.length >= 1) await publishTopology('two-relay', relays, { capacityAware: true, allowSingle: true });
-          else await publishTopology('direct');
+            connected.includes(peerId) && relayConsentByPeer.get(peerId)?.allow === true
+              && getRelaySafeChildSlots(peerId, sourceBps) > 0);
+          const relays = sourceBps > 0 ? chooseAutoRelays(sourceBps) : retained;
+          const changed = relays.length >= 1
+            ? await publishTopology('two-relay', relays, { capacityAware: true, allowSingle: true })
+            : await publishTopology('direct');
+          if (changed && autoBalanceCheckbox.checked) lastAutoTopologyChangeAt = Date.now();
         } else {
           const relays = activeTopology.relayPeerIds.filter((peerId) =>
             getCurrentPeerIds().includes(peerId) && relayConsentByPeer.get(peerId)?.allow === true);
-          if (relays.length === 2) await publishTopology('two-relay', relays, { capacityAware: true });
-          else await publishTopology('direct');
+          const changed = relays.length === 2
+            ? await publishTopology('two-relay', relays, { capacityAware: true })
+            : await publishTopology('direct');
+          if (changed) lastAutoTopologyChangeAt = Date.now();
         }
       } else {
         await publishTopology('direct');
@@ -818,16 +914,20 @@ function handlePeerSetChanged(peerId, joined) {
     }
   }
   refreshRelayOptions();
-  if (isHost) queueTopologyRefresh();
+  if (joined && !isHost && relayConsentCheckbox.checked) publishRelayConsent();
+  if (isHost) queueTopologyRefresh(!joined);
 }
 
 function publishRelayConsent() {
   if (!relayConsentAction) return;
-  const parsedCap = Number(relayUploadLimit.value);
-  const uploadCapMbps = Math.min(100, Math.max(0.25, Number.isFinite(parsedCap) ? parsedCap : 2));
-  relayUploadLimit.value = uploadCapMbps.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+  const uploadCapMbps = parseOptionalMbps(relayUploadLimit.value);
+  if (uploadCapMbps != null) relayUploadLimit.value = uploadCapMbps.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
   relayUploadLimit.disabled = !relayConsentCheckbox.checked;
-  relayConsentAction.send({ allow: relayConsentCheckbox.checked, uploadCapMbps }).catch(() => {
+  relayConsentAction.send({
+    allow: relayConsentCheckbox.checked,
+    uploadCapMbps,
+    capacitySlots: autoRelayCapacityState.slots,
+  }).catch(() => {
     showToast('Could not update relay consent. Check the room connection.');
   });
 }
@@ -844,6 +944,9 @@ function updateRoomStatus() {
 
 function clearRemoteStream(stream = remoteStream, message = 'The host stopped sharing.') {
   if (stream && remoteStream !== stream) return;
+  clearTimeout(handoffTimeout);
+  handoffTimeout = null;
+  pendingParentPeerId = '';
   remoteStream = null;
   remoteParentPeerId = '';
   remoteVideo.pause();
@@ -858,7 +961,16 @@ function clearRemoteStream(stream = remoteStream, message = 'The host stopped sh
 }
 
 function showRemoteStream(stream, metadata = {}, parentPeerId = '') {
-  if (!stream || remoteStream === stream) return;
+  if (!stream) return;
+  if (pendingParentPeerId && parentPeerId === pendingParentPeerId) {
+    clearTimeout(handoffTimeout);
+    handoffTimeout = null;
+    pendingParentPeerId = '';
+  }
+  if (remoteStream === stream) {
+    remoteParentPeerId = parentPeerId;
+    return;
+  }
   remoteStream = stream;
   remoteParentPeerId = parentPeerId;
   remoteVideo.srcObject = stream;
@@ -995,7 +1107,7 @@ async function joinRoom(roomId, password, inviteUrl, createAsHost = false) {
     hostPanel.hidden = !isHost;
     relayControls.hidden = !isHost;
     relayVolunteerCard.hidden = isHost;
-    relayConsentCheckbox.checked = false;
+    relayConsentCheckbox.checked = !isHost;
     updateStageForRole(false);
 
     topologyState = room.makeState('relay-topology', {
@@ -1014,47 +1126,65 @@ async function joinRoom(roomId, password, inviteUrl, createAsHost = false) {
     autoReliefSamples = 0;
     lastAutoTopologyChangeAt = 0;
     lastAutoEvaluationAt = 0;
+    autoHostCapacityState = { maxHealthySendBps: 0, healthySamples: 0, pressureSamples: 0, lastAdjustedAt: 0 };
+    autoRelayCapacityState = { slots: 1, healthySamples: 0, pressureSamples: 0, lastAdjustedAt: 0, recoverySamples: 0 };
     relayConsentAction = room.makeAction('relay-consent');
     relayConsentAction.onMessage((data, { peerId }) => {
       if (!peerId || typeof data?.allow !== 'boolean') return;
-      const cap = Number(data.uploadCapMbps);
-      if (!Number.isFinite(cap) || cap < 0.25 || cap > 100) return;
+      const cap = data.uploadCapMbps == null ? null : Number(data.uploadCapMbps);
+      if (cap != null && (!Number.isFinite(cap) || cap < 0.25 || cap > 100)) return;
       const previous = relayConsentByPeer.get(peerId);
+      const maxPeerSlots = Math.max(0, getCurrentPeerIds().length - 1);
+      const capacitySlots = Number.isInteger(data.capacitySlots)
+        ? Math.max(0, Math.min(maxPeerSlots, data.capacitySlots)) : previous?.capacitySlots ?? 1;
       relayConsentByPeer.set(peerId, {
         allow: data.allow,
         uploadCapMbps: cap,
+        capacitySlots,
         telemetry: previous?.telemetry || null,
       });
       refreshRelayOptions();
-      if (isHost && !data.allow && activeTopology.relayPeerIds.includes(peerId)) queueTopologyRefresh();
+      if (isHost && (!data.allow || previous?.uploadCapMbps !== cap) && activeTopology.mode === 'two-relay') {
+        queueTopologyRefresh(!data.allow);
+      }
     });
     relayMetricsAction = room.makeAction('relay-load-report');
     relayMetricsAction.onMessage((data, { peerId }) => {
       if (!isHost || !peerId || !data || !Number.isFinite(data.outgoingBps)
         || !Number.isFinite(data.sourceBps)
+        || !Number.isInteger(data.capacitySlots) || data.capacitySlots < 0
+        || !Number.isInteger(data.childCount) || data.childCount < 0
+        || typeof data.bweLimited !== 'boolean'
+        || data.topologyVersion !== activeTopology.version
         || !['none', 'bandwidth', 'cpu', 'other'].includes(data.qualityLimit)) return;
       const consent = relayConsentByPeer.get(peerId);
-      if (!consent?.allow) return;
+      const maxPeerSlots = Math.max(0, getCurrentPeerIds().length - 1);
+      if (!consent?.allow || !getCurrentPeerIds().includes(peerId) || data.capacitySlots > maxPeerSlots) return;
       relayConsentByPeer.set(peerId, {
         ...consent,
+        capacitySlots: data.capacitySlots,
         telemetry: {
           outgoingBps: Math.max(0, Math.min(1_000_000_000, data.outgoingBps)),
           sourceBps: Math.max(0, Math.min(1_000_000_000, data.sourceBps)),
           qualityLimit: data.qualityLimit,
+          bweLimited: data.bweLimited,
           childCount: Math.max(0, Math.min(1000, Math.floor(Number(data.childCount) || 0))),
+          capacitySlots: data.capacitySlots,
           receivedAt: Date.now(),
         },
       });
+      if (activeTopology.mode === 'two-relay' && autoBalanceCheckbox.checked) queueTopologyRefresh();
     });
-    relayUploadLimit.value = '2.0';
-    relayUploadLimit.disabled = true;
-    hostUploadBudget.value = '2.0';
-    autoBalanceCheckbox.checked = false;
+    relayUploadLimit.value = '';
+    relayUploadLimit.disabled = isHost;
+    hostUploadBudget.value = '';
+    autoBalanceCheckbox.checked = true;
     refreshRelayOptions();
 
     startDiagnostics(room);
     if (isHost) await publishTopology('direct');
     else await applyTopology(activeTopology);
+    if (!isHost) publishRelayConsent();
     updateRoomStatus();
   } catch (error) {
     if (currentRoomId !== roomId) return;
@@ -1173,6 +1303,9 @@ async function leaveRoom(showLobby = true) {
   const oldRoom = activeRoom;
   stopDiagnostics();
   clearTimeout(topologyRefreshTimer);
+  clearTimeout(handoffTimeout);
+  handoffTimeout = null;
+  pendingParentPeerId = '';
   stopSharing(false);
   if (forwardedStream && oldRoom) {
     try { await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {}); } catch { /* room may already have left */ }
@@ -1193,6 +1326,8 @@ async function leaveRoom(showLobby = true) {
   lastAutoEvaluationAt = 0;
   autoManualOverrideUntil = 0;
   autoBalanceInProgress = false;
+  autoHostCapacityState = { maxHealthySendBps: 0, healthySamples: 0, pressureSamples: 0, lastAdjustedAt: 0 };
+  autoRelayCapacityState = { slots: 1, healthySamples: 0, pressureSamples: 0, lastAdjustedAt: 0, recoverySamples: 0 };
   relayUploadLimit.disabled = true;
   autoBalanceCheckbox.checked = false;
   incomingScreen = null;
@@ -1277,8 +1412,8 @@ relayConsentCheckbox.addEventListener('change', () => {
   publishRelayConsent();
   const detail = relayVolunteerCard.querySelector('small');
   if (detail) detail.textContent = relayConsentCheckbox.checked
-    ? 'You have opted in. The host uses your upload budget to assign a safe number of viewers.'
-    : 'It forwards the host’s screen to assigned viewers. The upload budget guides placement; it is not a hard bandwidth limiter.';
+    ? 'This browser is eligible by default. If assigned, it forwards the screen using upload/data; capacity is adjusted gradually. You can opt out at any time.'
+    : 'This browser is not eligible to forward the screen. You can re-enable relaying at any time.';
 });
 relayUploadLimit.addEventListener('change', publishRelayConsent);
 autoBalanceCheckbox.addEventListener('change', () => {
@@ -1291,8 +1426,8 @@ autoBalanceCheckbox.addEventListener('change', () => {
   relayControlDetail.textContent = 'Automatic balancing enabled. It will wait for sustained upload pressure before changing the route.';
 });
 hostUploadBudget.addEventListener('change', () => {
-  const value = Number(hostUploadBudget.value);
-  hostUploadBudget.value = Math.min(100, Math.max(0.25, Number.isFinite(value) ? value : 2)).toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+  const capMbps = parseOptionalMbps(hostUploadBudget.value);
+  hostUploadBudget.value = capMbps == null ? '' : capMbps.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
   autoPressureSamples = 0;
   autoReliefSamples = 0;
 });

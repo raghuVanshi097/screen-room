@@ -91,16 +91,16 @@
               <strong>Adaptive relay prototype</strong>
               <span class="pill">EXPERIMENTAL</span>
             </div>
-            <p class="help-text">Choose two opted-in guests. The host sends to these relays; viewers beyond their declared capacity stay direct.</p>
+            <p class="help-text">All connected guests are eligible by default; automatic mode selects only the relays it needs. Each participant can opt out at any time.</p>
             <div class="adaptive-settings">
               <label class="relay-consent-label auto-balance-label" for="autoBalanceCheckbox">
-                <input id="autoBalanceCheckbox" type="checkbox" />
-                <span><strong>Enable automatic balancing</strong><small>After sustained load, move viewers to opted-in relays. Manual routing remains available; changes use smoothed stats and a cooldown.</small></span>
+                <input id="autoBalanceCheckbox" type="checkbox" checked />
+                <span><strong>Enable automatic balancing</strong><small>Periodically estimate capacity, add forwarding load cautiously, and back off when a node is constrained. Manual routing remains available.</small></span>
               </label>
-              <label class="capacity-input-label" for="hostUploadBudget">Host upload budget <span>Mbps</span>
-                <input id="hostUploadBudget" class="text-input" type="number" min="0.25" max="100" step="0.25" value="2.0" />
+              <label class="capacity-input-label" for="hostUploadBudget">Optional host upload cap <span>Mbps</span>
+                <input id="hostUploadBudget" class="text-input" type="number" min="0.25" max="100" step="0.25" placeholder="Auto" value="" />
               </label>
-              <p class="adaptive-note">Auto mode reacts to sustained measurements. Budgets reserve headroom for app traffic; they do not hard-throttle the network.</p>
+              <p class="adaptive-note">Leave the cap blank for cautious automatic capacity estimation. A set cap is a placement ceiling, not a hard network throttle.</p>
             </div>
             <div class="relay-select-grid">
               <label>Relay A<select id="relayPeerA" class="text-input"></select></label>
@@ -116,12 +116,13 @@
 
         <section id="relayVolunteerCard" class="card relay-volunteer-card" hidden>
           <label class="relay-consent-label" for="relayConsentCheckbox">
-            <input id="relayConsentCheckbox" type="checkbox" />
-            <span><strong>Allow this browser to relay</strong><small>It forwards the host’s screen to assigned viewers. The upload budget guides placement; it is not a hard bandwidth limiter.</small></span>
+            <input id="relayConsentCheckbox" type="checkbox" checked />
+            <span><strong>Allow this browser to relay (enabled by default)</strong><small>If selected, this browser forwards the host’s screen to assigned viewers and uses upload/data. Uncheck to opt out at any time.</small></span>
           </label>
-          <label id="relayUploadLimitWrap" class="capacity-input-label relay-capacity-label" for="relayUploadLimit">Forwarding upload budget <span>Mbps</span>
-            <input id="relayUploadLimit" class="text-input" type="number" min="0.25" max="100" step="0.25" value="2.0" disabled />
+          <label id="relayUploadLimitWrap" class="capacity-input-label relay-capacity-label" for="relayUploadLimit">Optional forwarding upload cap <span>Mbps</span>
+            <input id="relayUploadLimit" class="text-input" type="number" min="0.25" max="100" step="0.25" placeholder="Auto" value="" />
           </label>
+          <p class="adaptive-note relay-auto-note">With no cap, the app starts cautiously and adjusts the number of forwarded viewers from periodic health reports. Capacity estimates are not hard limits.</p>
         </section>
 
         <details id="diagnosticsCard" class="card diagnostics-card">

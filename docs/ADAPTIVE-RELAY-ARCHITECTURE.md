@@ -2,7 +2,7 @@
 
 ## Executive summary
 
-Screen Room is a static, browser-only screen-sharing app. A host captures a screen and sends it to guests over WebRTC. The goal is to preserve that peer-to-peer media design while reducing the host's upload burden: if direct delivery strains the host, opted-in guests forward the stream to other guests.
+Screen Room is a static, browser-only screen-sharing app. A host captures a screen and sends it to guests over WebRTC. The goal is to preserve that peer-to-peer media design while reducing the host's upload burden: if direct delivery strains the host, eligible guests forward the stream to other guests. Guests are eligible by default but can opt out at any time.
 
 This is **cooperative bandwidth redistribution**, not bandwidth creation. A relay tree can reduce the source host's fan-out, but participating relays take on the upload work. If the group has insufficient upload capacity, the app must keep some viewers direct, lower quality, or eventually use a media server.
 
@@ -11,7 +11,7 @@ The repository currently contains a **tested adaptive prototype**, not a general
 ## Product idea
 
 1. Start with direct host-to-guest delivery when it is working well.
-2. Ask guests to explicitly opt in before using their upload bandwidth to relay.
+2. Make guests eligible by default, with a clear notice and an immediate opt-out control; the planner assigns forwarding only to the nodes it needs.
 3. Measure outgoing media rates and WebRTC quality-limitation signals.
 4. If the host remains under upload pressure, move viewers behind willing relays.
 5. If a relay becomes constrained, rebalance its children across the selected relays; viewers that do not fit remain direct.
@@ -36,9 +36,9 @@ flowchart LR
 
 This is still the default behavior in the app. It has the shortest path and does not require guests to upload the stream onward.
 
-### Implemented prototype: one or two opted-in relays
+### Implemented prototype: one or two eligible relays
 
-For an eight-person room, the host may choose two opted-in guests. The automatic controller can also choose one relay in the narrow case where the host can support only one root edge and that relay's declared capacity can cover the remaining viewers.
+For an eight-person room, the host may choose two eligible guests. The automatic controller can also choose one relay when its estimated capacity makes that route useful. Eligibility is on by default for guests; the participant can opt out at any time.
 
 ```mermaid
 flowchart LR
@@ -68,7 +68,7 @@ flowchart LR
 
 ### Intended scale target: capacity-aware relay tree
 
-The intended architecture generalizes the current fixed relay count. **Two is not a permanent limit in the final design.** The coordinator should select a bounded-fan-out tree from opted-in peers, based on their declared upload budgets and measured load, with a configurable maximum depth. A small room may need only two relays (or none); a larger or more constrained room may need more relays overall, often in downstream tiers rather than all directly connected to the host. The number should be capacity-driven, not a hard-coded constant.
+The intended architecture generalizes the current fixed relay count. **Two is not a permanent limit in the final design.** The coordinator should select a bounded-fan-out tree from eligible peers, based on optional user caps and periodically adjusted capacity estimates, with a configurable maximum depth. A small room may need only two relays (or none); a larger or more constrained room may need more relays overall, often in downstream tiers rather than all directly connected to the host. The number should be capacity-driven, not a hard-coded constant.
 
 ```mermaid
 flowchart TD
@@ -89,8 +89,8 @@ A future control mesh can help find alternate parents and repair branches, while
 Let:
 
 - `B` be the measured outgoing stream rate per child connection.
-- `U_H` be the host's configured upload budget.
-- `U_i` be a relay's configured upload budget.
+- `U_H` be the host's optional upload cap, or its learned safe-capacity estimate when no cap is set.
+- `U_i` be a relay's optional upload cap, or its learned child-slot estimate when no cap is set.
 
 A rough safe fan-out estimate is:
 
@@ -99,21 +99,21 @@ host root slots  ≈ floor(0.75 × U_H / B)
 relay child slots ≈ floor(safetyShare × U_i / B)
 ```
 
-The default relay safety share is 75%. Recent relay telemetry indicating bandwidth/CPU limitation or use above 80% of its configured budget reduces the planning share. These are **placement heuristics**, not hard transport rate limits. Stats are RTP estimates and do not include all network overhead.
+For configured caps, the planner initially reserves 25% headroom and reduces its safe share when recent telemetry reports encoder pressure, a near-exhausted candidate-pair outgoing-bitrate estimate, or cap usage above 80%. With no cap, each relay starts at one child and probes upward only after sustained healthy forwarding; pressure reduces its estimate and healthy reports can later probe recovery. The host learns from its highest observed healthy send rate and plans with headroom. Candidate-pair bitrate estimates are only pressure signals, not measured spare uplink. These are **placement heuristics**, not hard transport rate limits. RTP stats do not include all network overhead, and the browser cannot see all competing household traffic.
 
 ### Automatic mode behavior in this prototype
 
-- It is **off by default**; direct delivery remains active until the host enables it.
-- The host upload budget defaults to **2 Mbps**. A host pressure sample is recorded when aggregate outbound RTP reaches 80% of that budget or an outbound video sender reports a `bandwidth` or `cpu` limitation.
-- Three consecutive diagnostics samples (about six seconds) trigger an attempt to route through opted-in relays.
-- The relay upload budget defaults to **2 Mbps per opted-in guest**. The host chooses up to two eligible relays using their declared budgets, available stats, and recent relay reports.
-- Relays report outgoing rate, source rate, encoder limitation, and child count about every four seconds. Reports older than 12 seconds are treated as stale.
-- While relayed, the host rebalances after sustained host/relay pressure, with an eight-second minimum interval between route changes. Overflow viewers remain direct.
-- Automatic return to direct mode requires the predicted direct load to remain below 55% of the host budget for ten samples (about 20 seconds).
+- Automatic balancing is **enabled by default**, but the initial topology is still direct. Routing changes only after sustained pressure.
+- The host upload cap and each guest forwarding cap are **optional and blank by default**. A configured host cap triggers pressure at 80% while direct and 85% while relayed; with no cap, the host uses its learned safe-send estimate and more conservative pressure thresholds.
+- The host learns an automatic capacity estimate from stable outgoing RTP samples, encoder-limitation signals, and candidate-pair outgoing-bitrate pressure signals. With no cap, three consecutive diagnostics samples near 90% of the learned estimate can trigger a routing attempt.
+- All guests are **eligible by default**, not all are assigned as relays. A guest can opt out at any time. The host auto-selects at most two relays in this prototype; manual routing still requires two.
+- With no relay cap, a relay begins at one child. It reports outgoing rate, source rate, encoder limitation, BWE pressure, child count, and learned child-slot capacity about every four seconds. After sustained healthy use, it may add one child slot; sustained bandwidth/CPU/BWE pressure reduces capacity. Reports older than 16 seconds are treated as stale. A zero-capacity relay can be probed again after a recovery cooldown.
+- A configured relay cap is an upper placement ceiling; estimated relay capacity can be lower. The host uses relay reports when assigning branches. Overflow viewers remain direct.
+- While relayed, the host rebalances after sustained host/relay pressure, with cooldowns between capacity and route changes. Automatic return to direct mode requires sustained estimated headroom (ten diagnostics samples, about 20 seconds).
 - A manual host route change pauses automatic changes for 30 seconds.
-- If no eligible relay route fits the declared budgets, the app reports that condition. It does **not** lower capture quality automatically.
+- If no eligible relay route fits the current estimates, the app reports that condition and falls back to direct delivery. It does **not** lower capture quality automatically.
 
-The budgets are supplied by participants; they are not guaranteed measurements of the available home uplink. The browser does not give this app a reliable measurement of all competing traffic on a user's network.
+A blank cap does not mean unlimited capacity. It means “estimate and probe cautiously.” User caps are placement ceilings, not network shapers; the application cannot promise that other household traffic will be unaffected.
 
 ## Implementation status
 
@@ -121,12 +121,14 @@ The budgets are supplied by participants; they are not guaranteed measurements o
 
 - Static direct WebRTC screen sharing remains the default.
 - Host-created rooms use Trystero's `roles()` plugin and self-certifying host/admin identity for route state.
-- Guests can opt in to forwarding and declare a per-app upload budget.
+- Guests are eligible to forward by default, see a clear upload-use notice, and can opt out at any time.
 - Host can manually apply a two-relay route or restore direct delivery.
-- Adaptive mode monitors per-peer RTP rates and `qualityLimitationReason`, then uses host/relay budgets to choose and rebalance a route.
+- On topology changes, outgoing streams are added on new edges before old edges are removed; viewers keep the last received frame, and relays keep forwarding the old upstream while the replacement path is negotiated.
+- Adaptive mode monitors per-peer RTP rates and `qualityLimitationReason`; optional caps constrain placement, while automatic estimates learn from stable host send and periodic relay child-capacity reports.
 - Relay reports are sent to the host over a Trystero action; route changes are published through admin-only room state.
 - Direct overflow is preserved if relay capacity is insufficient.
 - The diagnostics panel reports direct peer state, send/receive estimates, RTT, video FPS, packet loss, and encoder limitation reason.
+- `capacity.mjs` contains pure helpers for optional caps, safe child slots, and host/relay capacity learning; `tests/capacity.test.mjs` covers those transitions.
 - README documents relay testing and current limitations.
 
 ### Not done / known limitations
@@ -135,7 +137,7 @@ The budgets are supplied by participants; they are not guaranteed measurements o
 - **Not large-room ready:** `maxUsers` remains eight. The app still has no generalized topology controller or large-room media scaling.
 - **No Trystero `scale()` plugin:** current room connections use the existing small-room topology. Enabling `scale()` alone would not relay media.
 - **No automatic media quality reduction:** no sender `maxBitrate`/resolution policy is applied. Upload budgets influence placement only.
-- **No arbitrary subtree repair:** a relay departure currently uses best-effort direct fallback. There is no general alternate-parent search, make-before-break handoff, or guaranteed recovery.
+- **No guaranteed handoff/recovery:** parent changes now overlap old and new sends where possible and keep the last frame visible, but there is no receiver acknowledgement/commit protocol or general alternate-parent search. Short freezes can still occur during route changes or relay failure.
 - **No hard upload enforcement:** user budgets are advisory inputs. WebRTC congestion control and shared network use can cause actual rates to differ.
 - **Limited validation:** Playwright tests used isolated contexts on one machine and synthetic canvas capture. They verify route behavior, not WAN latency, actual screen-picker behavior, or real shared audio quality.
 - **External services remain:** Trystero public signaling relays and default STUN are used; TURN is not configured. Test runs logged some signaling WebSocket 403/503 responses even though sessions connected.
@@ -144,7 +146,7 @@ The budgets are supplied by participants; they are not guaranteed measurements o
 
 - There is no app-owned media server. GitHub Pages serves static files; Trystero's public relays provide discovery/signaling, and WebRTC carries each media edge between browsers. Default STUN is used; TURN is not configured.
 - The host browser remains the source and topology authority. Trystero `roles()` signs/authorizes the shared route state without an application account server. If the host closes, screen capture ends; the app does not elect a new source.
-- Guests must opt in before the host may assign them as relays. The upload budget is a placement hint, not an operating-system or network traffic shaper.
+- Guests are eligible by default and can opt out at any time. The upload cap is optional and is a placement ceiling, not an operating-system or network traffic shaper. The UI warns that relaying uses upload/data and relays are trusted viewers.
 - A relay is a room participant receiving the screen stream and forwarding it. Treat relays as trusted viewers; this design does not hide the screen from a relay.
 - Invite links contain the room password in the URL fragment and should be shared privately. New rooms use the self-certifying host-role room ID; older room links may need to be recreated.
 
@@ -174,15 +176,27 @@ The following are observations reported from Playwright/Chromium runs by the pro
 - With default 2 Mbps relay budgets, the high-bitrate synthetic case did not fit; raising budgets to 5 Mbps allowed the route. No JavaScript errors were reported.
 - Reported local RTTs were around 1–7 ms, which are not representative of users on separate networks.
 
+### New default-eligible / optional-cap implementation
+
+- Seven pure capacity tests pass: optional cap parsing, cap-to-slot calculation, healthy-load growth, no-traffic protection, overload backoff/recovery, BWE-pressure handling, and host capacity learning.
+- Headless Playwright/Chromium with four isolated contexts (host plus three guests) confirmed the default UI: all guests eligible, host auto-balancing enabled, and host/relay caps blank. A synthetic moving canvas reached all guests in direct mode. The test then set the host cap to 0.25 Mbps to force pressure while leaving relay caps blank; automatic relay routing activated in successful runs.
+- Relay reports increased one relay's assignment from one child to two after sustained forwarding. With the deliberately low host cap, the status showed a projected root rate around 600 kbps above the safe target around 188 kbps; the P2P path still delivered, but the configured target was infeasible even for one source copy. Some repeated runs did not find a feasible relay within the timeout, correctly reporting no eligible estimated headroom.
+- Before the handoff fix, one opt-out run showed a viewer without decoded frames for roughly 18–21 seconds. After adding overlap-add, retaining the old frame/forwarding path, and a 15-second stalled-handoff timeout, a manual relay-to-direct opt-out run recovered all viewers. Across 5 seconds of 100 ms samples after the route change, no viewer had a zero-width/not-ready video element; all were decoding at the end. This is a promising same-machine result, not a WAN guarantee.
+- No page-level JavaScript exceptions occurred. Browser console errors were present (about 6–12 per context); individual messages were not captured/classified. Sessions connected despite them.
+- `node --input-type=module --check < app.js`, syntax checks for the helper/test modules, HTML parsing, DOM-ID checks, and `git diff --check` pass.
+- These were same-machine Chromium contexts with a synthetic canvas capture shim—not real screen-picker/audio testing or WAN validation.
+
 ## Recommended next steps
 
-1. **Controlled A/B run:** Use a deterministic moving source and identical duration/conditions for direct versus automatic routing. Record median host send, each relay's send, each leaf's receive, frame rate, and encoder limitation.
-2. **Real-device/WAN run:** Test actual `getDisplayMedia()` capture and tab audio with host, relay, and leaf on separate networks. Measure added end-to-end delay, freezes, and join/recovery time.
-3. **Eight-person adaptive test:** Exercise relay departure, sustained relay overload, cap changes, no eligible relays, and direct overflow with the full current room size.
-4. **Generalize the tree:** Replace the fixed one/two-relay assignment with a capacity-aware variable-relay tree. Set explicit maximum fan-out and depth; use alternate parents or direct fallback when an edge fails.
-5. **Add quality adaptation:** If available peer upload cannot support the chosen routes, implement per-sender bitrate/resolution limits and a user-visible text/detail versus motion preference. Test encoder behavior across supported browsers before treating any cap as reliable.
-6. **Expand room limits only after measurement:** Test control-plane membership, connection counts, relay churn, and real networks before increasing `maxUsers`.
-7. **Revisit signaling reliability:** Evaluate alternative/configurable signaling relays and TURN options if join/rejoin failures persist. These can be introduced without routing media through an application-owned media server.
+1. **Make the browser regression repeatable:** Save a Playwright test for four isolated contexts and cover direct delivery, auto route activation, capacity growth/backoff, relay opt-out, and no-feasible-capacity behavior. Assert video is decoded by every viewer and capture `pageerror` plus signaling logs. The recent browser runs were throwaway scripts, not a checked-in integration suite.
+2. **Finish handoff safety:** The current overlap/last-frame fix reduces visible gaps but does not confirm that the new parent has delivered a decodable frame. Add a prepare/ack/commit (or equivalent) handoff: keep the old parent until the viewer confirms the new path, abort/retry on timeout, and bound stale-frame display. Test parent failure and opt-out during forwarding.
+3. **Capacity edge cases:** Test a set host cap, a set relay cap below stream rate, a relay reporting zero slots, recovery after cooldown, and no feasible relay route. Confirm that the controller reports when even one source copy exceeds the host target rather than implying the target is met.
+4. **Controlled A/B and real WAN:** Use a deterministic moving source for direct versus auto routing, then actual `getDisplayMedia()` and audio with host, relay, and leaf on separate networks. Record host/relay egress, receive FPS/loss, added delay, freezes, and rejoin time.
+5. **Eight-person failure test:** Exercise relay departure, overload, cap changes, opt-out, no eligible relays, and direct overflow with all eight current participant slots.
+6. **Generalize the tree:** Replace the fixed one/two-relay assignment with a capacity-aware variable-relay tree. Set explicit maximum fan-out and media-hop depth; use alternate parents or direct fallback when an edge fails.
+7. **Add quality adaptation:** If available peer upload cannot support the chosen routes, implement per-sender bitrate/resolution limits and a user-visible text/detail versus motion preference. Test encoder behavior across supported browsers before treating any cap as reliable.
+8. **Scale membership only after measurement:** Evaluate Trystero `scale()` for control-plane state/actions and connection counts, while retaining direct media links only for selected parent-child edges. Increase `maxUsers` in stages after WAN and churn testing.
+9. **Revisit signaling reliability:** Evaluate alternative/configurable signaling relays and TURN options if join/rejoin failures persist. These can be introduced without routing media through an application-owned media server.
 
 ## References and what they informed
 
