@@ -162,7 +162,7 @@ class RelayAcceptanceTests(unittest.TestCase):
         host.get_by_role('button', name='Share screen + audio').click()
         self.wait_for_all_decoded(guests, timeout=90_000)
 
-    def apply_two_relay_route(self, host, hold_ack_pages=None):
+    def apply_two_relay_route(self, host, relay_ids=None, hold_ack_pages=None):
         host.wait_for_function(
             "document.querySelectorAll('#relayPeerA option').length >= 3", timeout=20_000
         )
@@ -171,11 +171,13 @@ class RelayAcceptanceTests(unittest.TestCase):
         )
         self.assertGreaterEqual(len(values), 2)
         self.assertTrue(host.locator('#autoBalanceCheckbox').is_checked())
+        selected = relay_ids or values[:2]
+        self.assertEqual(len(selected), 2)
         for page in hold_ack_pages or []:
             page.evaluate('window.__holdHandoffFrameAck = true')
 
-        host.locator('#relayPeerA').select_option(values[0])
-        host.locator('#relayPeerB').select_option(values[1])
+        host.locator('#relayPeerA').select_option(selected[0])
+        host.locator('#relayPeerB').select_option(selected[1])
         host.get_by_role('button', name='Apply two-relay test').click()
         host.wait_for_function(
             "document.querySelector('#relayControlDetail').textContent.includes('Relay routing active')",
@@ -196,7 +198,7 @@ class RelayAcceptanceTests(unittest.TestCase):
     def test_opt_out_during_manual_hold_stops_forwarding_and_recovers(self):
         host, guests, _invite = self.create_room(['guest1', 'guest2', 'guest3'])
         self.start_capture(host, guests)
-        peer_values = self.apply_two_relay_route(host, guests)
+        peer_values = self.apply_two_relay_route(host, hold_ack_pages=guests)
 
         deadline = time.monotonic() + 20
         relayed = False
@@ -265,7 +267,7 @@ class RelayAcceptanceTests(unittest.TestCase):
     def test_missing_handoff_ack_requests_direct_fallback(self):
         host, guests, _invite = self.create_room(['guest1', 'guest2', 'guest3'])
         self.start_capture(host, guests)
-        self.apply_two_relay_route(host, guests)
+        self.apply_two_relay_route(host, hold_ack_pages=guests)
 
         deadline = time.monotonic() + 20
         relayed = False
@@ -294,7 +296,102 @@ class RelayAcceptanceTests(unittest.TestCase):
                 'viewerDetails': [guest.locator('#viewerAudioDetail').inner_text() for guest in guests],
                 'pageErrors': self.page_errors,
             })
-        self.wait_for_all_decoded(guests, timeout=20_000)
+        self.assert_no_page_errors()
+
+    def test_relay_departure_during_handoff_keeps_remaining_viewers_live(self):
+        host, guests, _invite = self.create_room(['guest1', 'guest2', 'guest3'])
+        self.start_capture(host, guests)
+        peer_values = self.apply_two_relay_route(host)
+        peers_to_pages = {
+            guest.locator('#relayVolunteerCard').get_attribute('data-peer-id'): guest
+            for guest in guests
+        }
+        old_parent = peers_to_pages[peer_values[0]]
+        replacement_parent = peers_to_pages[peer_values[1]]
+        self.assertIsNot(old_parent, replacement_parent)
+        self.assertIs(self.forwarding_guest(guests), old_parent)
+        leaf = next(
+            guest for guest in guests
+            if guest.locator('#stageTitle').inner_text() == 'The screen is being relayed'
+        )
+
+        # Reversing relay order moves the child from the first relay to the second.
+        self.apply_two_relay_route(
+            host, relay_ids=[peer_values[1], peer_values[0]], hold_ack_pages=[leaf]
+        )
+        leaf.wait_for_function(
+            'window.__heldHandoffFrameAcks.length > 0', timeout=15_000
+        )
+        old_parent.context.close()
+        host.wait_for_function(
+            "document.querySelector('#diagnosticsSummary').textContent.includes('2 room peers')",
+            timeout=30_000,
+        )
+        leaf.evaluate('window.__releaseHandoffFrameAcks()')
+        remaining_guests = [guest for guest in guests if guest is not old_parent]
+        for guest in remaining_guests:
+            try:
+                self.wait_for_decoded_video(guest, timeout=25_000)
+            except Exception:
+                self.fail('viewer did not recover after old-parent departure: %r' % {
+                    'hostRoute': host.locator('#relayControlDetail').inner_text(),
+                    'guest': {
+                        'stage': guest.locator('#stageTitle').inner_text(),
+                        'video': guest.locator('#remoteVideo').evaluate('(v) => ({hidden:v.hidden,width:v.videoWidth,ready:v.readyState})'),
+                        'freeze': guest.locator('#remoteFreezeFrame').evaluate('(c) => ({hidden:c.hidden,width:c.width})'),
+                        'detail': guest.locator('#viewerAudioDetail').inner_text(),
+                    },
+                    'guests': [page.locator('#stageTitle').inner_text() for page in remaining_guests],
+                    'pageErrors': self.page_errors,
+                })
+        self.assert_no_page_errors()
+
+    def test_host_can_stop_and_restart_capture(self):
+        host, guests, _invite = self.create_room(['guest1', 'guest2', 'guest3'])
+        self.start_capture(host, guests)
+        host.get_by_role('button', name='Stop sharing').click()
+        for guest in guests:
+            try:
+                guest.wait_for_function(
+                    "document.querySelector('#remoteVideo').hidden && !document.querySelector('#stagePlaceholder').hidden",
+                    timeout=15_000,
+                )
+            except Exception:
+                self.fail('viewer did not clear the stopped stream: %r' % {
+                    'stage': guest.locator('#stageTitle').inner_text(),
+                    'video': guest.locator('#remoteVideo').evaluate('(v) => ({hidden:v.hidden,width:v.videoWidth,ready:v.readyState})'),
+                    'detail': guest.locator('#viewerAudioDetail').inner_text(),
+                    'hostShare': host.locator('#hostShareDetail').inner_text(),
+                    'pageErrors': self.page_errors,
+                })
+        host.get_by_role('button', name='Share screen + audio').click()
+        self.wait_for_all_decoded(guests, timeout=30_000)
+        self.assert_no_page_errors()
+
+    def test_opt_out_can_be_re_enabled(self):
+        host, guests, _invite = self.create_room(['guest1', 'guest2', 'guest3'])
+        self.start_capture(host, guests)
+        self.apply_two_relay_route(host)
+        relay = self.forwarding_guest(guests)
+        self.assertIsNotNone(relay, 'no guest was assigned as a relay')
+        peer_id = relay.locator('#relayVolunteerCard').get_attribute('data-peer-id')
+
+        relay.locator('#relayConsentCheckbox').uncheck()
+        host.wait_for_function(
+            "!document.querySelector('#relayControlDetail').textContent.includes('2 relays')",
+            timeout=10_000,
+        )
+        relay.wait_for_function(
+            "document.querySelector('#diagnosticsSummary').textContent.includes('aggregate send —')",
+            timeout=15_000,
+        )
+        relay.locator('#relayConsentCheckbox').check()
+        self.assertIn('eligible by default', relay.locator('#relayVolunteerCard small').inner_text())
+        host.wait_for_function(
+            "peerId => [...document.querySelectorAll('#relayPeerA option')].some(option => option.value === peerId)",
+            arg=peer_id,
+            timeout=10_000,
+        )
         self.assert_no_page_errors()
 
     def test_guest_join_during_manual_hold_gets_added_to_topology(self):

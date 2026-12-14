@@ -56,6 +56,9 @@ let activeRoom = null;
 let currentRoomId = '';
 let isHost = false;
 let screenStream = null;
+let screenSessionId = '';
+let activeScreenSessionId = '';
+let lastStoppedScreenSessionId = '';
 let remoteStream = null;
 let toastTimer = null;
 let diagnosticsTimer = null;
@@ -81,6 +84,7 @@ let autoHostCapacityState = { maxHealthySendBps: 0, healthySamples: 0, pressureS
 let autoRelayCapacityState = { slots: 1, healthySamples: 0, pressureSamples: 0, lastAdjustedAt: 0, recoverySamples: 0 };
 let incomingScreen = null;
 let pendingIncomingScreens = new Map();
+let incomingTrackListeners = new WeakMap();
 let remoteParentPeerId = '';
 let pendingHandoff = null;
 let handoffTimeout = null;
@@ -424,8 +428,30 @@ function clearPendingHandoff(restoreOldPath = false) {
     remoteFreezeFrame.hidden = true;
     remoteVideo.hidden = false;
     remoteVideo.play().catch(() => {});
-    viewerAudioDetail.textContent = 'The previous delivery path is active while the room retries the route change.';
+    viewerAudioDetail.textContent = 'A decoded delivery path is active.';
   }
+}
+
+function hasDecodedLiveVideo(stream = remoteStream) {
+  return Boolean(stream && stream.getVideoTracks().some((track) => track.readyState === 'live')
+    && remoteVideo.readyState >= 2 && remoteVideo.videoWidth > 0);
+}
+
+function restorePendingOldPath(handoff) {
+  const stream = handoff?.oldStream;
+  if (stream && hasDecodedLiveVideo(stream)) {
+    const metadata = handoff.oldMetadata || {};
+    clearPendingHandoff();
+    incomingScreen = { stream, peerId: handoff.oldParentPeerId, metadata };
+    showRemoteStream(stream, metadata, handoff.oldParentPeerId);
+    viewerAudioDetail.textContent = 'The previous delivery path is active while the room retries the route change.';
+    return true;
+  }
+  if (remoteParentPeerId === handoff?.oldParentPeerId && hasDecodedLiveVideo()) {
+    clearPendingHandoff(true);
+    return true;
+  }
+  return false;
 }
 
 function beginPendingHandoff(oldParentPeerId, newParentPeerId, version) {
@@ -435,7 +461,14 @@ function beginPendingHandoff(oldParentPeerId, newParentPeerId, version) {
     && existing.newParentPeerId === newParentPeerId;
   const handoff = sameTransition
     ? existing
-    : { oldParentPeerId, newParentPeerId, version, failureReported: false };
+    : {
+      oldParentPeerId,
+      newParentPeerId,
+      version,
+      failureReported: false,
+      oldStream: remoteStream,
+      oldMetadata: incomingScreen?.metadata || {},
+    };
   const versionChanged = handoff.version !== version;
   handoff.version = version;
   if (versionChanged) handoff.failureReported = false;
@@ -468,7 +501,7 @@ function confirmDecodedHandoff(stream, parentPeerId) {
       || activeTopology.parents?.[selfPeerId] !== parentPeerId || remoteStream !== stream
       || remoteVideo.readyState < 2 || !remoteVideo.videoWidth) return;
     if (!getCurrentPeerIds().includes(handoff.oldParentPeerId)) {
-      clearPendingHandoff();
+      clearPendingHandoff(true);
       return;
     }
     screenHandoffAction.send({
@@ -476,7 +509,7 @@ function confirmDecodedHandoff(stream, parentPeerId) {
       topologyVersion: handoff.version,
       newParentPeerId: parentPeerId,
     }, { target: handoff.oldParentPeerId }).then(() => {
-      if (pendingHandoff === handoff) clearPendingHandoff();
+      if (pendingHandoff === handoff) clearPendingHandoff(true);
     }).catch(() => {});
   };
 
@@ -670,6 +703,7 @@ async function reconcileHostStream() {
     parentPeerId: selfPeerId,
     topologyVersion: activeTopology.version,
     hopCount: 0,
+    sessionId: screenSessionId,
   };
   const reconciled = await reconcileOutgoingStream(screenStream, sourceStreamTargets, desired, metadata);
   if (reconciled) clearStreamReconcileRetry();
@@ -722,6 +756,7 @@ async function reconcileRelayStream() {
     parentPeerId: selfPeerId,
     topologyVersion: activeTopology.version,
     hopCount: (Number(incomingMetadata.hopCount) || 0) + 1,
+    sessionId: incomingMetadata.sessionId,
   };
 
   if (forwardedStream && forwardedStream !== stream) {
@@ -762,7 +797,10 @@ async function applyTopology(value) {
   if (!isHost) {
     const oldParentPeerId = remoteParentPeerId || previousTopology.parents?.[selfPeerId] || '';
     if (pendingHandoff && nextParentPeerId === pendingHandoff.oldParentPeerId) {
-      clearPendingHandoff(true);
+      const restored = restorePendingOldPath(pendingHandoff);
+      if (!restored) {
+        beginPendingHandoff(remoteParentPeerId || nextParentPeerId, nextParentPeerId, value.version);
+      }
     } else if (pendingHandoff && nextParentPeerId === pendingHandoff.newParentPeerId) {
       beginPendingHandoff(pendingHandoff.oldParentPeerId, nextParentPeerId, value.version);
     } else if (oldParentPeerId && nextParentPeerId && nextParentPeerId !== oldParentPeerId) {
@@ -772,6 +810,8 @@ async function applyTopology(value) {
     }
   }
   activeTopology = value;
+  relayVolunteerCard.dataset.topologyVersion = String(value.version);
+  relayVolunteerCard.dataset.expectedParentPeerId = nextParentPeerId;
   if (!isHost && selfPeerId && value.rootPeerId) {
     for (const [peerId, pending] of [...pendingIncomingScreens]) {
       pendingIncomingScreens.delete(peerId);
@@ -1102,10 +1142,32 @@ function queueTopologyRefresh(urgent = false) {
   topologyRefreshTimer = setTimeout(refresh, 250);
 }
 
+function removeIncomingTrackListener(stream) {
+  const listener = stream && incomingTrackListeners.get(stream);
+  if (!listener) return;
+  stream.removeEventListener('addtrack', listener);
+  incomingTrackListeners.delete(stream);
+}
+
+function waitForIncomingVideoTrack(stream, metadata, parentPeerId) {
+  if (incomingTrackListeners.has(stream)) return;
+  const onAddTrack = () => {
+    if (!stream.getVideoTracks().some((track) => track.readyState === 'live')) return;
+    stream.removeEventListener('addtrack', onAddTrack);
+    incomingTrackListeners.delete(stream);
+    if (incomingScreen?.stream !== stream || activeTopology.parents?.[selfPeerId] !== parentPeerId) return;
+    showRemoteStream(stream, metadata, parentPeerId);
+    reconcileRelayStream();
+  };
+  incomingTrackListeners.set(stream, onAddTrack);
+  stream.addEventListener('addtrack', onAddTrack);
+}
+
 function handleIncomingScreen(stream, info = {}) {
   if (isHost || !stream) return;
   const metadata = info.metadata || {};
   if (metadata.kind !== 'screen') return;
+  if (metadata.sessionId && metadata.sessionId === lastStoppedScreenSessionId) return;
   if (!selfPeerId || !activeTopology.rootPeerId) {
     pendingIncomingScreens.set(info.peerId || stream.id, { stream, info });
     return;
@@ -1114,21 +1176,47 @@ function handleIncomingScreen(stream, info = {}) {
   const expectedParent = activeTopology.parents?.[selfPeerId];
   const parentPeerId = metadata.parentPeerId || info.peerId;
   if (!expectedParent || info.peerId !== expectedParent || parentPeerId !== expectedParent) {
-    if (Number.isInteger(metadata.topologyVersion) && metadata.topologyVersion >= activeTopology.version) {
+    const isCurrentHandoffFallback = pendingHandoff && info.peerId === pendingHandoff.oldParentPeerId
+      && stream.getVideoTracks().some((track) => track.readyState === 'live');
+    if (isCurrentHandoffFallback
+      || (Number.isInteger(metadata.topologyVersion) && metadata.topologyVersion >= activeTopology.version)) {
       pendingIncomingScreens.set(info.peerId || stream.id, { stream, info });
     }
     return;
   }
   pendingIncomingScreens.delete(info.peerId || stream.id);
+  if (incomingScreen?.stream && incomingScreen.stream !== stream) {
+    removeIncomingTrackListener(incomingScreen.stream);
+  }
 
   incomingScreen = { stream, peerId: info.peerId, metadata };
+  activeScreenSessionId = metadata.sessionId || '';
+  waitForIncomingVideoTrack(stream, metadata, info.peerId);
+  if (!stream.getVideoTracks().some((track) => track.readyState === 'live')) return;
   showRemoteStream(stream, metadata, info.peerId);
   reconcileRelayStream();
 }
 
 function handleScreenHandoffMessage(data, { peerId } = {}) {
-  if (!activeRoom || !peerId || !data || !Number.isInteger(data.topologyVersion)
-    || typeof data.newParentPeerId !== 'string') return;
+  if (!activeRoom || !peerId || !data) return;
+  if (data.status === 'stopped') {
+    if (isHost || peerId !== activeTopology.rootPeerId || typeof data.sessionId !== 'string') return;
+    lastStoppedScreenSessionId = data.sessionId;
+    for (const [key, pending] of [...pendingIncomingScreens]) {
+      if (pending.info.metadata?.sessionId === data.sessionId) {
+        removeIncomingTrackListener(pending.stream);
+        pendingIncomingScreens.delete(key);
+      }
+    }
+    if (activeScreenSessionId !== data.sessionId) return;
+    activeScreenSessionId = '';
+    if (incomingScreen?.stream) removeIncomingTrackListener(incomingScreen.stream);
+    incomingScreen = null;
+    clearRemoteStream(remoteStream, 'The host stopped sharing.');
+    reconcileRelayStream().catch(() => {});
+    return;
+  }
+  if (!Number.isInteger(data.topologyVersion) || typeof data.newParentPeerId !== 'string') return;
 
   if (data.status === 'ready') {
     if (!getCurrentPeerIds().includes(peerId)) return;
@@ -1162,7 +1250,14 @@ function handleScreenHandoffMessage(data, { peerId } = {}) {
       return;
     }
     autoBalanceInProgress = true;
-    publishTopology('direct').then((changed) => {
+    publishTopology('direct').then(async (changed) => {
+      if (screenStream && getCurrentPeerIds().includes(peerId)) {
+        if (sourceStreamTargets.has(peerId)) {
+          try { await activeRoom.removeStream(screenStream, { target: peerId }); } catch { /* retry below */ }
+          sourceStreamTargets.delete(peerId);
+        }
+        await reconcileHostStream();
+      }
       relayControlDetail.textContent = changed
         ? 'A viewer did not receive a decoded frame on its new path. Direct delivery was restored temporarily.'
         : 'A viewer is still waiting for a replacement path; direct delivery is already active.';
@@ -1182,6 +1277,7 @@ function handlePeerSetChanged(peerId, joined) {
     earlyHandoffAcks.delete(peerId);
     relayConsentByPeer.delete(peerId);
     if (incomingScreen?.peerId === peerId) {
+      if (incomingScreen.stream) removeIncomingTrackListener(incomingScreen.stream);
       incomingScreen = null;
       if (!isHost && remoteStream) {
         pendingHandoff = {
@@ -1255,6 +1351,7 @@ function clearRemoteStream(stream = remoteStream, message = 'The host stopped sh
   pendingHandoff = null;
   remoteStream = null;
   remoteParentPeerId = '';
+  remoteVideo.dataset.parentPeerId = '';
   remoteVideo.pause();
   remoteVideo.srcObject = null;
   remoteVideo.hidden = true;
@@ -1271,6 +1368,7 @@ function showRemoteStream(stream, metadata = {}, parentPeerId = '') {
   if (!stream) return;
   if (remoteStream === stream) {
     remoteParentPeerId = parentPeerId;
+    remoteVideo.dataset.parentPeerId = parentPeerId;
     remoteFreezeFrame.hidden = true;
     remoteVideo.hidden = false;
     remoteVideo.play().catch(() => {});
@@ -1279,6 +1377,7 @@ function showRemoteStream(stream, metadata = {}, parentPeerId = '') {
   }
   remoteStream = stream;
   remoteParentPeerId = parentPeerId;
+  remoteVideo.dataset.parentPeerId = parentPeerId;
   remoteFreezeFrame.hidden = true;
   remoteVideo.srcObject = stream;
   remoteVideo.hidden = false;
@@ -1408,6 +1507,7 @@ async function joinRoom(roomId, password, inviteUrl, createAsHost = false) {
     if (activeRoom !== room) return;
     const self = await room.getSelf();
     selfPeerId = self.peerId;
+    relayVolunteerCard.dataset.peerId = selfPeerId;
     selfUserId = self.userId;
     const assignedRoles = room.getRoles?.(selfUserId) || [];
     isHost = createAsHost || assignedRoles.includes('admin');
@@ -1564,6 +1664,7 @@ function startSharing() {
       return;
     }
     screenStream = stream;
+    screenSessionId = crypto.randomUUID();
     hostPreview.srcObject = stream;
     hostPreview.hidden = false;
     stopShareButton.disabled = false;
@@ -1596,6 +1697,11 @@ function stopSharing(endedByBrowser = false) {
   const stream = screenStream;
   if (!stream) return;
   clearStreamReconcileRetry();
+  const stoppedSessionId = screenSessionId;
+  screenSessionId = '';
+  if (stoppedSessionId && screenHandoffAction) {
+    screenHandoffAction.send({ status: 'stopped', sessionId: stoppedSessionId }).catch(() => {});
+  }
   screenStream = null;
   for (const peerId of [...sourceStreamTargets]) {
     try { Promise.resolve(activeRoom?.removeStream(stream, { target: peerId })).catch(() => {}); } catch { /* room may already have left */ }
@@ -1633,6 +1739,9 @@ async function leaveRoom(showLobby = true) {
   activeRoom = null;
   currentRoomId = '';
   isHost = false;
+  screenSessionId = '';
+  activeScreenSessionId = '';
+  lastStoppedScreenSessionId = '';
   selfPeerId = '';
   selfUserId = '';
   topologyState = null;
@@ -1652,7 +1761,10 @@ async function leaveRoom(showLobby = true) {
   relayUploadLimit.disabled = true;
   autoBalanceCheckbox.checked = false;
   incomingScreen = null;
+  for (const pending of pendingIncomingScreens.values()) removeIncomingTrackListener(pending.stream);
+  if (incomingScreen?.stream) removeIncomingTrackListener(incomingScreen.stream);
   pendingIncomingScreens.clear();
+  incomingTrackListeners = new WeakMap();
   pendingHandoff = null;
   pendingHandoffTargets.clear();
   earlyHandoffAcks.clear();
