@@ -47,6 +47,29 @@ SYNTHETIC_CAPTURE = r"""
 })();
 """
 
+HANDOFF_ACK_TEST_HOOK = r"""
+(() => {
+  window.__holdHandoffFrameAck = false;
+  window.__heldHandoffFrameAcks = [];
+  window.__releaseHandoffFrameAcks = () => {
+    const callbacks = window.__heldHandoffFrameAcks.splice(0);
+    for (const callback of callbacks) {
+      callback(performance.now(), { width: 1, height: 1, mediaTime: 0, presentedFrames: 1 });
+    }
+  };
+  const prototype = HTMLVideoElement.prototype;
+  const nativeCallback = prototype.requestVideoFrameCallback;
+  if (typeof nativeCallback !== 'function') return;
+  prototype.requestVideoFrameCallback = function (callback) {
+    if (this.id === 'remoteVideo' && window.__holdHandoffFrameAck) {
+      window.__heldHandoffFrameAcks.push(callback);
+      return window.__heldHandoffFrameAcks.length;
+    }
+    return nativeCallback.call(this, callback);
+  };
+})();
+"""
+
 class QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self, _format, *_args):
         pass
@@ -86,6 +109,7 @@ class RelayAcceptanceTests(unittest.TestCase):
     def open_page(self, name):
         context = self.browser.new_context()
         context.add_init_script(SYNTHETIC_CAPTURE)
+        context.add_init_script(HANDOFF_ACK_TEST_HOOK)
         page = context.new_page()
         self.contexts.append(context)
         self.pages.append(page)
@@ -138,7 +162,7 @@ class RelayAcceptanceTests(unittest.TestCase):
         host.get_by_role('button', name='Share screen + audio').click()
         self.wait_for_all_decoded(guests, timeout=90_000)
 
-    def apply_two_relay_route(self, host):
+    def apply_two_relay_route(self, host, hold_ack_pages=None):
         host.wait_for_function(
             "document.querySelectorAll('#relayPeerA option').length >= 3", timeout=20_000
         )
@@ -147,6 +171,8 @@ class RelayAcceptanceTests(unittest.TestCase):
         )
         self.assertGreaterEqual(len(values), 2)
         self.assertTrue(host.locator('#autoBalanceCheckbox').is_checked())
+        for page in hold_ack_pages or []:
+            page.evaluate('window.__holdHandoffFrameAck = true')
 
         host.locator('#relayPeerA').select_option(values[0])
         host.locator('#relayPeerB').select_option(values[1])
@@ -170,7 +196,7 @@ class RelayAcceptanceTests(unittest.TestCase):
     def test_opt_out_during_manual_hold_stops_forwarding_and_recovers(self):
         host, guests, _invite = self.create_room(['guest1', 'guest2', 'guest3'])
         self.start_capture(host, guests)
-        self.apply_two_relay_route(host)
+        peer_values = self.apply_two_relay_route(host, guests)
 
         deadline = time.monotonic() + 20
         relayed = False
@@ -184,6 +210,40 @@ class RelayAcceptanceTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(relayed, 'a guest did not receive the relay stream')
         self.wait_for_all_decoded(guests)
+        leaf_label = host.locator('#relayPeerA').evaluate(
+            "(select, peerId) => [...select.options].find(option => option.value === peerId).textContent",
+            peer_values[2],
+        )
+        held_ack_count = sum(
+            guest.evaluate('window.__heldHandoffFrameAcks.length') for guest in guests
+        )
+        self.assertGreater(held_ack_count, 0, 'the first-frame acknowledgement was not intercepted')
+        host.wait_for_function(
+            """label => {
+              const row = [...document.querySelectorAll('#diagnosticsRows tr')]
+                .find(item => item.cells[0] && item.cells[0].textContent === label);
+              return Boolean(row && row.cells[2].textContent.trim() !== '—');
+            }""",
+            arg=leaf_label,
+            timeout=12_000,
+        )
+        # Delaying the acknowledgement must retain the old host->viewer edge.
+        for guest in guests:
+            guest.evaluate('window.__releaseHandoffFrameAcks()')
+        host.wait_for_function(
+            """label => {
+              const row = [...document.querySelectorAll('#diagnosticsRows tr')]
+                .find(item => item.cells[0] && item.cells[0].textContent === label);
+              return Boolean(row && row.cells[2].textContent.trim() === '—');
+            }""",
+            arg=leaf_label,
+            timeout=12_000,
+        )
+        # If the receiver did not acknowledge a decoded frame, the 15-second
+        # handoff timeout would request direct fallback. The manual hold should
+        # keep this successful relay route in place past that timeout.
+        host.wait_for_timeout(16_000)
+        self.assertIn('2 relays', host.locator('#relayControlDetail').inner_text())
 
         # Manual routing holds automatic changes for 30 seconds. Opt-out must
         # still stop this relay locally and trigger an urgent host replan.
@@ -200,6 +260,41 @@ class RelayAcceptanceTests(unittest.TestCase):
         )
         self.wait_for_all_decoded(guests, timeout=20_000)
         self.assertIn('not eligible to forward', relay.locator('#relayVolunteerCard small').inner_text())
+        self.assert_no_page_errors()
+
+    def test_missing_handoff_ack_requests_direct_fallback(self):
+        host, guests, _invite = self.create_room(['guest1', 'guest2', 'guest3'])
+        self.start_capture(host, guests)
+        self.apply_two_relay_route(host, guests)
+
+        deadline = time.monotonic() + 20
+        relayed = False
+        while time.monotonic() < deadline:
+            relayed = any(
+                guest.locator('#stageTitle').inner_text() == 'The screen is being relayed'
+                for guest in guests
+            )
+            if relayed:
+                break
+            time.sleep(0.2)
+        self.assertTrue(relayed, 'a guest did not receive the relay stream')
+        held_ack_count = sum(
+            guest.evaluate('window.__heldHandoffFrameAcks.length') for guest in guests
+        )
+        self.assertGreater(held_ack_count, 0, 'the handoff acknowledgement was not held')
+
+        try:
+            host.wait_for_function(
+                "document.querySelector('#relayControlDetail').textContent.includes('Direct delivery was restored temporarily')",
+                timeout=25_000,
+            )
+        except Exception:
+            self.fail('handoff timeout did not trigger direct fallback: %r' % {
+                'hostRoute': host.locator('#relayControlDetail').inner_text(),
+                'viewerDetails': [guest.locator('#viewerAudioDetail').inner_text() for guest in guests],
+                'pageErrors': self.page_errors,
+            })
+        self.wait_for_all_decoded(guests, timeout=20_000)
         self.assert_no_page_errors()
 
     def test_guest_join_during_manual_hold_gets_added_to_topology(self):

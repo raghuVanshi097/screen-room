@@ -61,7 +61,7 @@ python -m playwright install chromium
 python tests/relay_acceptance.py
 ```
 
-The browser suite checks relay opt-out during the manual-route hold and a guest joining during that hold. It requires internet access to the third-party signaling service and is an integration check, not a WAN benchmark.
+The browser suite checks relay opt-out and guest joins during the manual-route hold, plus both delayed-ack edge retention and timeout-triggered direct fallback. It requires internet access to the third-party signaling service and is an integration check, not a WAN benchmark.
 
 ## Manual testing
 

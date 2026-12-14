@@ -67,6 +67,7 @@ let topologyState = null;
 let activeTopology = { version: 0, mode: 'direct', rootPeerId: '', relayPeerIds: [], parents: {} };
 let relayConsentAction = null;
 let relayMetricsAction = null;
+let screenHandoffAction = null;
 let relayConsentByPeer = new Map();
 let latestPeerStats = new Map();
 let autoPressureSamples = 0;
@@ -81,8 +82,10 @@ let autoRelayCapacityState = { slots: 1, healthySamples: 0, pressureSamples: 0, 
 let incomingScreen = null;
 let pendingIncomingScreens = new Map();
 let remoteParentPeerId = '';
-let pendingParentPeerId = '';
+let pendingHandoff = null;
 let handoffTimeout = null;
+let pendingHandoffTargets = new Map();
+let earlyHandoffAcks = new Map();
 let sourceStreamTargets = new Set();
 let forwardedStreamTargets = new Set();
 let forwardedStream = null;
@@ -374,6 +377,118 @@ function getChildrenFor(peerId, topology = activeTopology) {
     .map(([childPeerId]) => childPeerId);
 }
 
+function updatePendingHandoffTargets(previousTopology, nextTopology) {
+  if (!selfPeerId || !activeRoom) return;
+  const connected = new Set(getCurrentPeerIds());
+
+  for (const [peerId, pending] of [...pendingHandoffTargets]) {
+    const newParentPeerId = nextTopology.parents?.[peerId];
+    if (!connected.has(peerId) || !newParentPeerId || newParentPeerId === selfPeerId) {
+      pendingHandoffTargets.delete(peerId);
+      continue;
+    }
+    pending.version = nextTopology.version;
+    pending.newParentPeerId = newParentPeerId;
+  }
+
+  for (const peerId of getChildrenFor(selfPeerId, previousTopology)) {
+    if (!connected.has(peerId)) continue;
+    const newParentPeerId = nextTopology.parents?.[peerId];
+    if (!newParentPeerId || newParentPeerId === selfPeerId) continue;
+    const earlyAck = earlyHandoffAcks.get(peerId);
+    if (earlyAck?.version === nextTopology.version && earlyAck.newParentPeerId === newParentPeerId) {
+      earlyHandoffAcks.delete(peerId);
+      pendingHandoffTargets.delete(peerId);
+      continue;
+    }
+    pendingHandoffTargets.set(peerId, { version: nextTopology.version, newParentPeerId });
+  }
+
+  for (const [peerId, ack] of [...earlyHandoffAcks]) {
+    if (ack.version < nextTopology.version || !connected.has(peerId)) earlyHandoffAcks.delete(peerId);
+  }
+}
+
+function addPendingHandoffTargets(targets, connected = new Set(getCurrentPeerIds())) {
+  for (const peerId of pendingHandoffTargets.keys()) {
+    if (connected.has(peerId)) targets.add(peerId);
+  }
+  return targets;
+}
+
+function clearPendingHandoff(restoreOldPath = false) {
+  clearTimeout(handoffTimeout);
+  handoffTimeout = null;
+  pendingHandoff = null;
+  if (restoreOldPath && remoteStream) {
+    remoteFreezeFrame.hidden = true;
+    remoteVideo.hidden = false;
+    remoteVideo.play().catch(() => {});
+    viewerAudioDetail.textContent = 'The previous delivery path is active while the room retries the route change.';
+  }
+}
+
+function beginPendingHandoff(oldParentPeerId, newParentPeerId, version) {
+  const existing = pendingHandoff;
+  const sameTransition = existing
+    && existing.oldParentPeerId === oldParentPeerId
+    && existing.newParentPeerId === newParentPeerId;
+  const handoff = sameTransition
+    ? existing
+    : { oldParentPeerId, newParentPeerId, version, failureReported: false };
+  const versionChanged = handoff.version !== version;
+  handoff.version = version;
+  if (versionChanged) handoff.failureReported = false;
+  pendingHandoff = handoff;
+  freezeRemoteFrame();
+  viewerAudioDetail.textContent = 'Changing delivery path. Keeping the last decoded frame until the new parent delivers a frame.';
+  if (sameTransition && !versionChanged && handoffTimeout) return;
+
+  clearTimeout(handoffTimeout);
+  handoffTimeout = setTimeout(() => {
+    if (pendingHandoff !== handoff || handoff.failureReported) return;
+    handoff.failureReported = true;
+    viewerAudioDetail.textContent = 'The new path has not delivered a decoded frame. Asking the host to try direct delivery.';
+    if (!screenHandoffAction || !activeTopology.rootPeerId) return;
+    screenHandoffAction.send({
+      status: 'failed',
+      topologyVersion: handoff.version,
+      newParentPeerId: handoff.newParentPeerId,
+    }, { target: activeTopology.rootPeerId }).catch(() => {});
+  }, 15_000);
+}
+
+function confirmDecodedHandoff(stream, parentPeerId) {
+  const handoff = pendingHandoff;
+  if (!handoff || handoff.newParentPeerId !== parentPeerId
+    || handoff.version !== activeTopology.version || !screenHandoffAction) return;
+
+  const acknowledge = () => {
+    if (pendingHandoff !== handoff || handoff.version !== activeTopology.version
+      || activeTopology.parents?.[selfPeerId] !== parentPeerId || remoteStream !== stream
+      || remoteVideo.readyState < 2 || !remoteVideo.videoWidth) return;
+    if (!getCurrentPeerIds().includes(handoff.oldParentPeerId)) {
+      clearPendingHandoff();
+      return;
+    }
+    screenHandoffAction.send({
+      status: 'ready',
+      topologyVersion: handoff.version,
+      newParentPeerId: parentPeerId,
+    }, { target: handoff.oldParentPeerId }).then(() => {
+      if (pendingHandoff === handoff) clearPendingHandoff();
+    }).catch(() => {});
+  };
+
+  if (typeof remoteVideo.requestVideoFrameCallback === 'function') {
+    remoteVideo.requestVideoFrameCallback(acknowledge);
+  } else if (remoteVideo.readyState >= 2 && remoteVideo.videoWidth > 0) {
+    requestAnimationFrame(acknowledge);
+  } else {
+    remoteVideo.addEventListener('loadeddata', acknowledge, { once: true });
+  }
+}
+
 function getHostUploadCapBps() {
   const capMbps = parseOptionalMbps(hostUploadBudget.value);
   return capMbps == null ? null : capMbps * 1_000_000;
@@ -546,7 +661,9 @@ async function reconcileHostStream() {
   const assigned = activeTopology.rootPeerId === selfPeerId
     ? getChildrenFor(selfPeerId)
     : [];
-  const desired = new Set(assigned.filter((peerId) => connected.has(peerId)));
+  const desired = addPendingHandoffTargets(
+    new Set(assigned.filter((peerId) => connected.has(peerId))), connected,
+  );
   const metadata = {
     kind: 'screen',
     originPeerId: selfPeerId,
@@ -563,6 +680,7 @@ async function reconcileHostStream() {
 async function reconcileRelayStream() {
   if (!activeRoom || isHost || !selfPeerId) return;
   if (!relayConsentCheckbox.checked) {
+    pendingHandoffTargets.clear();
     const removed = !forwardedStream
       || await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
     if (!removed) {
@@ -592,7 +710,11 @@ async function reconcileRelayStream() {
   }
 
   const stream = incomingScreen.stream;
-  const desired = new Set(getChildrenFor(selfPeerId).filter((peerId) => peerId !== expectedParent));
+  const connected = new Set(getCurrentPeerIds());
+  const desired = addPendingHandoffTargets(
+    new Set(getChildrenFor(selfPeerId).filter((peerId) => peerId !== expectedParent && connected.has(peerId))),
+    connected,
+  );
   const incomingMetadata = incomingScreen.metadata || {};
   const metadata = {
     kind: 'screen',
@@ -634,9 +756,20 @@ async function reconcileRelayStream() {
 
 async function applyTopology(value) {
   if (!isValidTopology(value) || activeRoom == null) return;
+  const previousTopology = activeTopology;
+  updatePendingHandoffTargets(previousTopology, value);
   const nextParentPeerId = value.parents?.[selfPeerId] || '';
-  if (!isHost && remoteParentPeerId && nextParentPeerId && nextParentPeerId !== remoteParentPeerId) {
-    freezeRemoteFrame();
+  if (!isHost) {
+    const oldParentPeerId = remoteParentPeerId || previousTopology.parents?.[selfPeerId] || '';
+    if (pendingHandoff && nextParentPeerId === pendingHandoff.oldParentPeerId) {
+      clearPendingHandoff(true);
+    } else if (pendingHandoff && nextParentPeerId === pendingHandoff.newParentPeerId) {
+      beginPendingHandoff(pendingHandoff.oldParentPeerId, nextParentPeerId, value.version);
+    } else if (oldParentPeerId && nextParentPeerId && nextParentPeerId !== oldParentPeerId) {
+      beginPendingHandoff(oldParentPeerId, nextParentPeerId, value.version);
+    } else if (pendingHandoff && !nextParentPeerId) {
+      clearPendingHandoff();
+    }
   }
   activeTopology = value;
   if (!isHost && selfPeerId && value.rootPeerId) {
@@ -666,27 +799,21 @@ async function applyTopology(value) {
     return;
   }
 
-  const expectedParent = activeTopology.parents[selfPeerId] || '';
-  if (remoteParentPeerId && expectedParent && expectedParent !== remoteParentPeerId) {
-    pendingParentPeerId = expectedParent;
-    clearTimeout(handoffTimeout);
-    viewerAudioDetail.textContent = 'Changing delivery path. Keeping the last received frame until the new stream arrives.';
-    handoffTimeout = setTimeout(() => {
-      if (pendingParentPeerId !== expectedParent || remoteParentPeerId === expectedParent) return;
-      incomingScreen = null;
-      clearRemoteStream(remoteStream, 'The replacement path did not connect. Waiting for the host to restore the stream.');
-      reconcileRelayStream().catch(() => {});
-    }, 15_000);
-  }
+  updateRelayVolunteerStatus();
+  await reconcileRelayStream();
+}
+
+function updateRelayVolunteerStatus() {
+  if (isHost || !activeRoom) return;
   const children = getChildrenFor(selfPeerId);
+  const forwardingCount = new Set([...children, ...pendingHandoffTargets.keys()]).size;
   relayVolunteerCard.hidden = false;
-  const relayState = children.length > 0
-    ? `This browser is forwarding to ${children.length} viewer${children.length === 1 ? '' : 's'}.`
+  const relayState = forwardingCount > 0
+    ? `This browser is forwarding to ${forwardingCount} viewer${forwardingCount === 1 ? '' : 's'}${pendingHandoffTargets.size ? ' (including a handoff in progress)' : ''}.`
     : 'This browser is not currently forwarding the screen.';
   relayVolunteerCard.querySelector('small').textContent = relayConsentCheckbox.checked
     ? `${relayState} With no cap, capacity is estimated and adjusted gradually. You can opt out at any time.`
     : 'This browser is not eligible to forward the screen. You can re-enable relaying at any time.';
-  await reconcileRelayStream();
 }
 
 async function publishTopology(mode, relayPeerIds = [], options = {}) {
@@ -984,23 +1111,90 @@ function handleIncomingScreen(stream, info = {}) {
     return;
   }
   if (metadata.originPeerId !== activeTopology.rootPeerId) return;
-  pendingIncomingScreens.delete(info.peerId || stream.id);
   const expectedParent = activeTopology.parents?.[selfPeerId];
   const parentPeerId = metadata.parentPeerId || info.peerId;
-  if (!expectedParent || info.peerId !== expectedParent || parentPeerId !== expectedParent) return;
+  if (!expectedParent || info.peerId !== expectedParent || parentPeerId !== expectedParent) {
+    if (Number.isInteger(metadata.topologyVersion) && metadata.topologyVersion >= activeTopology.version) {
+      pendingIncomingScreens.set(info.peerId || stream.id, { stream, info });
+    }
+    return;
+  }
+  pendingIncomingScreens.delete(info.peerId || stream.id);
 
   incomingScreen = { stream, peerId: info.peerId, metadata };
   showRemoteStream(stream, metadata, info.peerId);
   reconcileRelayStream();
 }
 
+function handleScreenHandoffMessage(data, { peerId } = {}) {
+  if (!activeRoom || !peerId || !data || !Number.isInteger(data.topologyVersion)
+    || typeof data.newParentPeerId !== 'string') return;
+
+  if (data.status === 'ready') {
+    if (!getCurrentPeerIds().includes(peerId)) return;
+    const pending = pendingHandoffTargets.get(peerId);
+    if (!pending) {
+      earlyHandoffAcks.set(peerId, {
+        version: data.topologyVersion,
+        newParentPeerId: data.newParentPeerId,
+      });
+      return;
+    }
+    if (pending.version !== data.topologyVersion
+      || pending.newParentPeerId !== data.newParentPeerId) return;
+    pendingHandoffTargets.delete(peerId);
+    earlyHandoffAcks.delete(peerId);
+    updateRelayVolunteerStatus();
+    const reconcile = isHost ? reconcileHostStream() : reconcileRelayStream();
+    Promise.resolve(reconcile).catch(() => scheduleStreamReconcileRetry());
+    return;
+  }
+
+  if (data.status !== 'failed' || !isHost
+    || data.topologyVersion !== activeTopology.version
+    || activeTopology.parents?.[peerId] !== data.newParentPeerId) return;
+
+  autoManualOverrideUntil = Date.now() + 30_000;
+  const restoreDirect = () => {
+    if (!activeRoom || !isHost) return;
+    if (autoBalanceInProgress) {
+      setTimeout(restoreDirect, 250);
+      return;
+    }
+    autoBalanceInProgress = true;
+    publishTopology('direct').then((changed) => {
+      relayControlDetail.textContent = changed
+        ? 'A viewer did not receive a decoded frame on its new path. Direct delivery was restored temporarily.'
+        : 'A viewer is still waiting for a replacement path; direct delivery is already active.';
+    }).catch((error) => {
+      relayControlDetail.textContent = error.message || 'Could not restore direct delivery after a handoff failure.';
+    }).finally(() => {
+      autoBalanceInProgress = false;
+    });
+  };
+  restoreDirect();
+}
+
 function handlePeerSetChanged(peerId, joined) {
   if (!activeRoom) return;
   if (!joined) {
+    pendingHandoffTargets.delete(peerId);
+    earlyHandoffAcks.delete(peerId);
     relayConsentByPeer.delete(peerId);
     if (incomingScreen?.peerId === peerId) {
       incomingScreen = null;
-      clearRemoteStream(remoteStream, 'The relay disconnected. Waiting for the host to restore the stream.');
+      if (!isHost && remoteStream) {
+        pendingHandoff = {
+          oldParentPeerId: peerId,
+          newParentPeerId: '',
+          version: activeTopology.version,
+          failureReported: false,
+        };
+        freezeRemoteFrame();
+        viewerAudioDetail.textContent = 'The previous parent disconnected. Waiting for the replacement path.';
+      } else {
+        clearRemoteStream(remoteStream, 'The relay disconnected. Waiting for the host to restore the stream.');
+      }
       reconcileRelayStream();
     }
   }
@@ -1058,7 +1252,7 @@ function clearRemoteStream(stream = remoteStream, message = 'The host stopped sh
   if (stream && remoteStream !== stream) return;
   clearTimeout(handoffTimeout);
   handoffTimeout = null;
-  pendingParentPeerId = '';
+  pendingHandoff = null;
   remoteStream = null;
   remoteParentPeerId = '';
   remoteVideo.pause();
@@ -1075,16 +1269,12 @@ function clearRemoteStream(stream = remoteStream, message = 'The host stopped sh
 
 function showRemoteStream(stream, metadata = {}, parentPeerId = '') {
   if (!stream) return;
-  if (pendingParentPeerId && parentPeerId === pendingParentPeerId) {
-    clearTimeout(handoffTimeout);
-    handoffTimeout = null;
-    pendingParentPeerId = '';
-  }
   if (remoteStream === stream) {
     remoteParentPeerId = parentPeerId;
     remoteFreezeFrame.hidden = true;
     remoteVideo.hidden = false;
     remoteVideo.play().catch(() => {});
+    confirmDecodedHandoff(stream, parentPeerId);
     return;
   }
   remoteStream = stream;
@@ -1106,12 +1296,13 @@ function showRemoteStream(stream, metadata = {}, parentPeerId = '') {
   remoteVideo.play().catch(() => {
     if (hasAudio) enableAudioButton.hidden = false;
   });
+  confirmDecodedHandoff(stream, parentPeerId);
 
   for (const track of stream.getTracks()) {
     track.addEventListener('ended', () => {
       if (remoteStream !== stream || stream.getTracks().some((item) => item.readyState === 'live')) return;
       if (incomingScreen?.stream === stream) incomingScreen = null;
-      if (pendingParentPeerId) {
+      if (pendingHandoff) {
         viewerAudioDetail.textContent = 'Changing delivery path. Keeping the last received frame until the new stream arrives.';
         reconcileRelayStream();
         return;
@@ -1270,6 +1461,8 @@ async function joinRoom(roomId, password, inviteUrl, createAsHost = false) {
         queueTopologyRefresh(true);
       }
     });
+    screenHandoffAction = room.makeAction('screen-path-handoff');
+    screenHandoffAction.onMessage(handleScreenHandoffMessage);
     relayMetricsAction = room.makeAction('relay-load-report');
     relayMetricsAction.onMessage((data, { peerId }) => {
       if (!isHost || !peerId || !data || !Number.isFinite(data.outgoingBps)
@@ -1432,7 +1625,6 @@ async function leaveRoom(showLobby = true) {
   topologyRefreshRetryCount = 0;
   clearTimeout(handoffTimeout);
   handoffTimeout = null;
-  pendingParentPeerId = '';
   clearStreamReconcileRetry();
   stopSharing(false);
   if (forwardedStream && oldRoom) {
@@ -1446,6 +1638,7 @@ async function leaveRoom(showLobby = true) {
   topologyState = null;
   relayConsentAction = null;
   relayMetricsAction = null;
+  screenHandoffAction = null;
   relayConsentByPeer.clear();
   latestPeerStats.clear();
   autoPressureSamples = 0;
@@ -1460,6 +1653,9 @@ async function leaveRoom(showLobby = true) {
   autoBalanceCheckbox.checked = false;
   incomingScreen = null;
   pendingIncomingScreens.clear();
+  pendingHandoff = null;
+  pendingHandoffTargets.clear();
+  earlyHandoffAcks.clear();
   forwardedStream = null;
   forwardedStreamTargets.clear();
   sourceStreamTargets.clear();
