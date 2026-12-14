@@ -43,6 +43,7 @@ const stageTitle = $('stageTitle');
 const streamPill = $('streamPill');
 const stagePlaceholder = $('stagePlaceholder');
 const remoteVideo = $('remoteVideo');
+const remoteFreezeFrame = $('remoteFreezeFrame');
 const viewerAudioDetail = $('viewerAudioDetail');
 const enableAudioButton = $('enableAudioButton');
 const diagnosticsSummary = $('diagnosticsSummary');
@@ -85,6 +86,10 @@ let sourceStreamTargets = new Set();
 let forwardedStreamTargets = new Set();
 let forwardedStream = null;
 let topologyRefreshTimer = null;
+let topologyRefreshUrgent = false;
+let topologyRefreshRetryCount = 0;
+let streamReconcileRetryTimer = null;
+let streamReconcileRetryCount = 0;
 
 try {
   displayedName = localStorage.getItem('screen-room-name') || '';
@@ -498,26 +503,77 @@ function refreshRelayOptions() {
 }
 
 async function reconcileOutgoingStream(stream, currentTargets, desiredTargets, metadata) {
-  if (!activeRoom || !stream) return;
-  // Establish new edges before removing old ones so parent changes have a chance to overlap.
+  if (!activeRoom || !stream) return false;
+  const room = activeRoom;
+  const addedTargets = [];
+  let failedPeerId = '';
+
+  // Do not tear down the old route unless every replacement edge can be added.
   for (const peerId of desiredTargets) {
     if (currentTargets.has(peerId)) continue;
     try {
-      await activeRoom.addStream(stream, { target: peerId, metadata });
+      await room.addStream(stream, { target: peerId, metadata });
+      if (activeRoom !== room) {
+        try { await room.removeStream(stream, { target: peerId }); } catch { /* old room is closing */ }
+        return false;
+      }
       currentTargets.add(peerId);
+      addedTargets.push(peerId);
     } catch (error) {
-      if (isHost) hostShareDetail.textContent = `Could not send to ${formatPeerId(peerId)}: ${error.message || 'connection error'}`;
+      failedPeerId = peerId;
+      if (isHost && activeRoom === room) {
+        hostShareDetail.textContent = `Could not send to ${formatPeerId(peerId)}: ${error.message || 'connection error'}`;
+      }
+      break;
     }
   }
+
+  if (failedPeerId) {
+    for (const peerId of addedTargets) {
+      try { await room.removeStream(stream, { target: peerId }); } catch { /* keep the previous route if rollback fails */ }
+      if (activeRoom === room) currentTargets.delete(peerId);
+    }
+    return false;
+  }
+
+  let removalFailed = false;
   for (const peerId of [...currentTargets]) {
     if (desiredTargets.has(peerId)) continue;
-    try { await activeRoom.removeStream(stream, { target: peerId }); } catch { /* peer may have left */ }
+    try {
+      await room.removeStream(stream, { target: peerId });
+    } catch {
+      if (activeRoom === room && getCurrentPeerIds().includes(peerId)) {
+        removalFailed = true;
+        continue;
+      }
+    }
+    if (activeRoom !== room) return false;
     currentTargets.delete(peerId);
   }
+  return !removalFailed;
+}
+
+function clearStreamReconcileRetry() {
+  clearTimeout(streamReconcileRetryTimer);
+  streamReconcileRetryTimer = null;
+  streamReconcileRetryCount = 0;
+}
+
+function scheduleStreamReconcileRetry() {
+  if (!activeRoom || streamReconcileRetryTimer || streamReconcileRetryCount >= 5) return;
+  const room = activeRoom;
+  const delay = Math.min(8000, 500 * (2 ** streamReconcileRetryCount));
+  streamReconcileRetryCount += 1;
+  streamReconcileRetryTimer = setTimeout(() => {
+    streamReconcileRetryTimer = null;
+    if (activeRoom !== room) return;
+    const retry = isHost ? reconcileHostStream() : reconcileRelayStream();
+    Promise.resolve(retry).catch(() => scheduleStreamReconcileRetry());
+  }, delay);
 }
 
 async function reconcileHostStream() {
-  if (!activeRoom || !isHost || !screenStream) return;
+  if (!activeRoom || !isHost || !screenStream) return false;
   const connected = new Set(getCurrentPeerIds());
   const assigned = activeTopology.rootPeerId === selfPeerId
     ? getChildrenFor(selfPeerId)
@@ -530,19 +586,39 @@ async function reconcileHostStream() {
     topologyVersion: activeTopology.version,
     hopCount: 0,
   };
-  await reconcileOutgoingStream(screenStream, sourceStreamTargets, desired, metadata);
+  const reconciled = await reconcileOutgoingStream(screenStream, sourceStreamTargets, desired, metadata);
+  if (reconciled) clearStreamReconcileRetry();
+  else scheduleStreamReconcileRetry();
+  return reconciled;
 }
 
 async function reconcileRelayStream() {
   if (!activeRoom || isHost || !selfPeerId) return;
+  if (!relayConsentCheckbox.checked) {
+    const removed = !forwardedStream
+      || await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
+    if (!removed) {
+      scheduleStreamReconcileRetry();
+      return;
+    }
+    forwardedStream = null;
+    forwardedStreamTargets = new Set();
+    clearStreamReconcileRetry();
+    return;
+  }
   const expectedParent = activeTopology.parents?.[selfPeerId];
   const receivedFromExpectedParent = incomingScreen && incomingScreen.peerId === expectedParent;
   if (!receivedFromExpectedParent) {
     // Keep the old upstream and its existing children alive while the replacement path is negotiated.
     if (!incomingScreen && forwardedStream) {
-      await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
+      const removed = await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
+      if (!removed) {
+        scheduleStreamReconcileRetry();
+        return;
+      }
       forwardedStream = null;
       forwardedStreamTargets = new Set();
+      clearStreamReconcileRetry();
     }
     return;
   }
@@ -562,10 +638,15 @@ async function reconcileRelayStream() {
     const oldStream = forwardedStream;
     const oldTargets = forwardedStreamTargets;
     const newTargets = new Set();
-    if (desired.size) await reconcileOutgoingStream(stream, newTargets, desired, metadata);
+    const prepared = !desired.size || await reconcileOutgoingStream(stream, newTargets, desired, metadata);
+    if (!prepared) {
+      scheduleStreamReconcileRetry();
+      return;
+    }
     await reconcileOutgoingStream(oldStream, oldTargets, new Set(), {});
     forwardedStream = desired.size ? stream : null;
     forwardedStreamTargets = desired.size ? newTargets : new Set();
+    clearStreamReconcileRetry();
     return;
   }
 
@@ -573,15 +654,22 @@ async function reconcileRelayStream() {
     if (forwardedStream) await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {});
     forwardedStream = null;
     forwardedStreamTargets = new Set();
+    clearStreamReconcileRetry();
     return;
   }
 
   forwardedStream = stream;
-  await reconcileOutgoingStream(stream, forwardedStreamTargets, desired, metadata);
+  const reconciled = await reconcileOutgoingStream(stream, forwardedStreamTargets, desired, metadata);
+  if (reconciled) clearStreamReconcileRetry();
+  else scheduleStreamReconcileRetry();
 }
 
 async function applyTopology(value) {
   if (!isValidTopology(value) || activeRoom == null) return;
+  const nextParentPeerId = value.parents?.[selfPeerId] || '';
+  if (!isHost && remoteParentPeerId && nextParentPeerId && nextParentPeerId !== remoteParentPeerId) {
+    freezeRemoteFrame();
+  }
   activeTopology = value;
   if (!isHost && selfPeerId && value.rootPeerId) {
     for (const [peerId, pending] of [...pendingIncomingScreens]) {
@@ -849,11 +937,33 @@ async function evaluateAutoBalance(entries, totalSend) {
 }
 
 function queueTopologyRefresh(urgent = false) {
+  topologyRefreshUrgent = topologyRefreshUrgent || urgent;
   clearTimeout(topologyRefreshTimer);
-  topologyRefreshTimer = setTimeout(async () => {
-    if (!isHost || !topologyState) return;
-    if ((autoBalanceCheckbox.checked && Date.now() < autoManualOverrideUntil) || autoBalanceInProgress) return;
-    if (autoBalanceCheckbox.checked && !urgent && Date.now() - lastAutoTopologyChangeAt < 12_000) return;
+  const refresh = async () => {
+    if (!isHost || !topologyState) {
+      topologyRefreshTimer = null;
+      topologyRefreshUrgent = false;
+      topologyRefreshRetryCount = 0;
+      return;
+    }
+    if (autoBalanceInProgress) {
+      topologyRefreshTimer = setTimeout(refresh, 250);
+      return;
+    }
+
+    const now = Date.now();
+    const isUrgent = topologyRefreshUrgent;
+    const deferredUntil = autoBalanceCheckbox.checked && !isUrgent
+      ? Math.max(autoManualOverrideUntil, lastAutoTopologyChangeAt + 12_000)
+      : 0;
+    if (deferredUntil > now) {
+      topologyRefreshTimer = setTimeout(refresh, deferredUntil - now);
+      return;
+    }
+
+    topologyRefreshTimer = null;
+    topologyRefreshUrgent = false;
+    autoBalanceInProgress = true;
     try {
       if (activeTopology.mode === 'two-relay') {
         if (autoBalanceCheckbox.checked) {
@@ -866,7 +976,7 @@ function queueTopologyRefresh(urgent = false) {
           const changed = relays.length >= 1
             ? await publishTopology('two-relay', relays, { capacityAware: true, allowSingle: true })
             : await publishTopology('direct');
-          if (changed && autoBalanceCheckbox.checked) lastAutoTopologyChangeAt = Date.now();
+          if (changed) lastAutoTopologyChangeAt = Date.now();
         } else {
           const relays = activeTopology.relayPeerIds.filter((peerId) =>
             getCurrentPeerIds().includes(peerId) && relayConsentByPeer.get(peerId)?.allow === true);
@@ -878,10 +988,23 @@ function queueTopologyRefresh(urgent = false) {
       } else {
         await publishTopology('direct');
       }
+      topologyRefreshRetryCount = 0;
     } catch (error) {
       relayControlDetail.textContent = error.message || 'Could not refresh the relay route.';
+      if (topologyRefreshRetryCount < 5) {
+        const retryDelay = Math.min(8000, 500 * (2 ** topologyRefreshRetryCount));
+        topologyRefreshRetryCount += 1;
+        topologyRefreshUrgent = topologyRefreshUrgent || isUrgent;
+        topologyRefreshTimer = setTimeout(() => queueTopologyRefresh(isUrgent), retryDelay);
+      } else {
+        topologyRefreshRetryCount = 0;
+      }
+    } finally {
+      autoBalanceInProgress = false;
+      if (topologyRefreshUrgent && topologyRefreshTimer === null) queueTopologyRefresh(true);
     }
-  }, 250);
+  };
+  topologyRefreshTimer = setTimeout(refresh, 250);
 }
 
 function handleIncomingScreen(stream, info = {}) {
@@ -915,7 +1038,7 @@ function handlePeerSetChanged(peerId, joined) {
   }
   refreshRelayOptions();
   if (joined && !isHost && relayConsentCheckbox.checked) publishRelayConsent();
-  if (isHost) queueTopologyRefresh(!joined);
+  if (isHost) queueTopologyRefresh(true);
 }
 
 function publishRelayConsent() {
@@ -942,6 +1065,27 @@ function updateRoomStatus() {
   }
 }
 
+function freezeRemoteFrame() {
+  if (remoteFreezeFrame && !remoteFreezeFrame.hidden) return true;
+  const width = remoteVideo.videoWidth;
+  const height = remoteVideo.videoHeight;
+  if (!width || !height) return false;
+  try {
+    remoteFreezeFrame.width = width;
+    remoteFreezeFrame.height = height;
+    const context = remoteFreezeFrame.getContext('2d');
+    if (!context) return false;
+    context.drawImage(remoteVideo, 0, 0, width, height);
+    remoteFreezeFrame.hidden = false;
+    remoteVideo.pause();
+    remoteVideo.hidden = true;
+    stagePlaceholder.hidden = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function clearRemoteStream(stream = remoteStream, message = 'The host stopped sharing.') {
   if (stream && remoteStream !== stream) return;
   clearTimeout(handoffTimeout);
@@ -952,6 +1096,7 @@ function clearRemoteStream(stream = remoteStream, message = 'The host stopped sh
   remoteVideo.pause();
   remoteVideo.srcObject = null;
   remoteVideo.hidden = true;
+  remoteFreezeFrame.hidden = true;
   stagePlaceholder.hidden = false;
   stageTitle.textContent = 'Waiting for the host';
   streamPill.textContent = 'NO STREAM';
@@ -969,10 +1114,14 @@ function showRemoteStream(stream, metadata = {}, parentPeerId = '') {
   }
   if (remoteStream === stream) {
     remoteParentPeerId = parentPeerId;
+    remoteFreezeFrame.hidden = true;
+    remoteVideo.hidden = false;
+    remoteVideo.play().catch(() => {});
     return;
   }
   remoteStream = stream;
   remoteParentPeerId = parentPeerId;
+  remoteFreezeFrame.hidden = true;
   remoteVideo.srcObject = stream;
   remoteVideo.hidden = false;
   stagePlaceholder.hidden = true;
@@ -994,6 +1143,11 @@ function showRemoteStream(stream, metadata = {}, parentPeerId = '') {
     track.addEventListener('ended', () => {
       if (remoteStream !== stream || stream.getTracks().some((item) => item.readyState === 'live')) return;
       if (incomingScreen?.stream === stream) incomingScreen = null;
+      if (pendingParentPeerId) {
+        viewerAudioDetail.textContent = 'Changing delivery path. Keeping the last received frame until the new stream arrives.';
+        reconcileRelayStream();
+        return;
+      }
       clearRemoteStream(stream, 'The upstream screen stream ended.');
       reconcileRelayStream();
     }, { once: true });
@@ -1145,7 +1299,7 @@ async function joinRoom(roomId, password, inviteUrl, createAsHost = false) {
       });
       refreshRelayOptions();
       if (isHost && (!data.allow || previous?.uploadCapMbps !== cap) && activeTopology.mode === 'two-relay') {
-        queueTopologyRefresh(!data.allow);
+        queueTopologyRefresh(true);
       }
     });
     relayMetricsAction = room.makeAction('relay-load-report');
@@ -1256,7 +1410,8 @@ function startSharing() {
     setHostAudioState(stream.getAudioTracks().length > 0);
     stream.getVideoTracks()[0]?.addEventListener('ended', () => stopSharing(true), { once: true });
     try {
-      await reconcileHostStream();
+      const reconciled = await reconcileHostStream();
+      if (!reconciled) return;
       hostShareDetail.textContent = activeTopology.mode === 'two-relay'
         ? 'Screen capture is active. The stream is sent to selected relays and directly to any overflow viewers.'
         : 'Screen capture is active. The stream is being sent directly to connected guests.';
@@ -1279,6 +1434,7 @@ function startSharing() {
 function stopSharing(endedByBrowser = false) {
   const stream = screenStream;
   if (!stream) return;
+  clearStreamReconcileRetry();
   screenStream = null;
   for (const peerId of [...sourceStreamTargets]) {
     try { Promise.resolve(activeRoom?.removeStream(stream, { target: peerId })).catch(() => {}); } catch { /* room may already have left */ }
@@ -1303,9 +1459,13 @@ async function leaveRoom(showLobby = true) {
   const oldRoom = activeRoom;
   stopDiagnostics();
   clearTimeout(topologyRefreshTimer);
+  topologyRefreshTimer = null;
+  topologyRefreshUrgent = false;
+  topologyRefreshRetryCount = 0;
   clearTimeout(handoffTimeout);
   handoffTimeout = null;
   pendingParentPeerId = '';
+  clearStreamReconcileRetry();
   stopSharing(false);
   if (forwardedStream && oldRoom) {
     try { await reconcileOutgoingStream(forwardedStream, forwardedStreamTargets, new Set(), {}); } catch { /* room may already have left */ }
@@ -1344,6 +1504,7 @@ async function leaveRoom(showLobby = true) {
   remoteVideo.pause();
   remoteVideo.srcObject = null;
   remoteVideo.hidden = true;
+  remoteFreezeFrame.hidden = true;
   remoteVideo.muted = true;
   stagePlaceholder.hidden = false;
   updateStageForRole(false);
@@ -1409,6 +1570,7 @@ directDeliveryButton.addEventListener('click', async () => {
   }
 });
 relayConsentCheckbox.addEventListener('change', () => {
+  reconcileRelayStream().catch(() => {});
   publishRelayConsent();
   const detail = relayVolunteerCard.querySelector('small');
   if (detail) detail.textContent = relayConsentCheckbox.checked
